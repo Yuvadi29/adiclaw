@@ -5,7 +5,8 @@ import path from "node:path";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import * as config from "../ai/ai.config";
 import { mcpRegistry } from "../mcp";
-import { githubProviderConfig } from "../mcp/providers/github";
+import { GITHUB_READ_ONLY_TOOLS } from "../mcp/providers/github";
+import { loadSettings, setSettings } from "../config/settings";
 import { Session } from "./session";
 
 const realConfig = { ...config };
@@ -32,29 +33,27 @@ const model = new MockLanguageModelV4({
         return replies.shift();
     },
 });
-const savedToken = process.env.GITHUB_PERSONAL_ACCESS_TOKEN;
 
 const toolNames = (request: any): string[] => request.tools.map((t: any) => t.name);
 const systemOf = (request: any): string => request.prompt.find((m: any) => m.role === "system").content;
 
 beforeAll(() => {
     mock.module("../ai/ai.config", () => ({ getAgentModel: () => model }));
-    process.env.GITHUB_PERSONAL_ACCESS_TOKEN = "test";
+    setSettings({ ...loadSettings({ dir: "/nonexistent", cwd: "/nonexistent", env: {} }), keys: { github: "test" } });
     mcpRegistry.register({
         name: "github",
         getTools: () => ["get_issue", "merge_pull_request"].map((name) => ({
             name,
             description: name,
             schema: (require("zod") as typeof import("zod")).z.object({}),
-            readOnly: githubProviderConfig.readOnlyTools!.includes(name),
+            readOnly: GITHUB_READ_ONLY_TOOLS.includes(name),
             execute: async () => `${name} ran`,
         })),
     });
 });
 afterAll(() => {
     mock.module("../ai/ai.config", () => realConfig);
-    if (savedToken === undefined) delete process.env.GITHUB_PERSONAL_ACCESS_TOKEN;
-    else process.env.GITHUB_PERSONAL_ACCESS_TOKEN = savedToken;
+    setSettings();
 });
 beforeEach(() => {
     requests = [];

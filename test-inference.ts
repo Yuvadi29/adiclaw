@@ -46,7 +46,7 @@ async function runBenchmark() {
   const invariantSystem = [
     "You are AdiClaw, a highly specialized autonomous coding engine.",
     "Rules: Think step by step. Use tools appropriately. Be direct.",
-    "Workspace Root: /Users/adityatrivedi/Desktop/Dev/adiclaw",
+    "Workspace Root: /path/to/project",
     "Environment: Bun v1.3, macOS Darwin arm64, Apple Silicon Metal",
     "Available Tools: read_file, modify_file, create_file, delete_file, execute_shell, list_files, search_files",
   ].join("\n");

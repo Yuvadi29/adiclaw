@@ -1,4 +1,5 @@
 import { tool } from "ai";
+import { settings } from "../config/settings";
 import { MCPRegistry, safeToolName } from "./registry";
 import { githubProviderConfig } from "./providers/github";
 import { youtubeMCPProvider } from "./providers/youtube";
@@ -9,16 +10,17 @@ let connecting: Promise<void> | undefined;
 
 /** Names of the integrations that are set up, whether or not they have connected yet. */
 export function configuredIntegrations(): string[] {
-    return ["youtube", ...(process.env.GITHUB_PERSONAL_ACCESS_TOKEN ? ["github"] : [])];
+    return [...(settings().youtube ? ["youtube"] : []), ...(settings().keys.github ? ["github"] : [])];
 }
 
 /** Connect once, in the background. Failures are kept for whoever asks for the tools. */
 export function initMCP(): Promise<void> {
     connecting ??= (async () => {
-        mcpRegistry.register(youtubeMCPProvider);
-        if (process.env.GITHUB_PERSONAL_ACCESS_TOKEN) {
+        const { youtube, keys } = settings();
+        if (youtube) mcpRegistry.register(youtubeMCPProvider);
+        if (keys.github) {
             const { createMCPProvider } = await import("./runtime/client");
-            mcpRegistry.register(await createMCPProvider(githubProviderConfig));
+            mcpRegistry.register(await createMCPProvider(githubProviderConfig(keys.github)));
         }
     })();
     connecting.catch(() => { }); // reported by loadIntegration

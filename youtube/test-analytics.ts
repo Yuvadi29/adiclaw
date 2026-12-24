@@ -1,9 +1,9 @@
-import { getCodingAddaAnalytics } from "./analytics";
+import { getChannelAnalytics } from "./analytics";
 
 try {
-  console.log("\nFetching Coding Adda analytics...\n");
+  console.log("\nFetching analytics...\n");
 
-  const analytics = await getCodingAddaAnalytics();
+  const analytics = await getChannelAnalytics();
 
   console.log(`${analytics.startDate} → ${analytics.endDate}`);
 
@@ -25,7 +25,7 @@ try {
 
   console.log(`Subscribers lost:    ${analytics.subscribersLost}`);
 
-  console.log("\n✓ Coding Adda analytics loaded\n");
+  console.log("\n✓ analytics loaded\n");
 } catch (error) {
   console.error("\n✗ Analytics failed\n");
 

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { getAgentModel } from "../ai/ai.config";
 import { aiSession } from "../ai/session";
 import { sessionTracker } from "../ai/session/session-tracker";
+import { settings } from "../config/settings";
 import { buildSystemPrompt, loadProjectContext, type ProjectContext } from "../context/prompt-builder";
 import { retrieveMemoryContext } from "../context/retrivers/engine";
 import { buildFileContents } from "../input/build-file-contents";
@@ -58,7 +59,7 @@ export class Session {
     private messages: any[] = [];
     private project: Promise<ProjectContext>;
     private readonly executor: ToolExecutor;
-    private readonly gate = new PermissionGate();
+    private readonly gate = new PermissionGate(undefined, settings().allow);
     private readonly activeIntegrations = new Set<string>();
     private readonly knownMemories = new Set<string>();
 
@@ -220,7 +221,7 @@ export class Session {
         const policies = Object.assign({}, ...sets.map((s) => s.policies));
         const own: Record<string, any> = Object.assign({}, ...sets.map((s) => s.tools));
 
-        if (process.env.FIRECRAWL_API_KEY) {
+        if (settings().keys.firecrawl) {
             for (const [name, webTool] of Object.entries(createWebTools())) {
                 own[name] = webTool;
                 policies[name] = "auto";

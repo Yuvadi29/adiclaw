@@ -1,3 +1,4 @@
+import { settings } from "../../config/settings";
 import { BaseRuntime } from "./base";
 import type {
   InferenceRequest,
@@ -21,12 +22,14 @@ export class OpenRouterRuntime extends BaseRuntime {
     maxContext: 128000,
   };
 
-  private readonly apiKey: string;
   private readonly baseUrl = "https://openrouter.ai/api/v1";
 
-  constructor(apiKey?: string) {
+  constructor(private readonly explicitKey?: string) {
     super();
-    this.apiKey = apiKey || process.env.OPENROUTER_API_KEY || "";
+  }
+
+  private get apiKey(): string {
+    return this.explicitKey || settings().keys.openrouter || "";
   }
 
   async isAvailable(): Promise<boolean> {

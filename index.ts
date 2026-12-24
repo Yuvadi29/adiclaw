@@ -24,5 +24,14 @@ program
     await runWakeUp();
   });
 
+program
+  .command("setup")
+  .description("Choose a model and save your keys and settings")
+  .action(async () => {
+    const { runSetup } = await import("./commands/setup");
+    await runSetup();
+    process.exit(0);
+  });
+
 await program.parseAsync(process.argv);
 shutdown("completed", 0);

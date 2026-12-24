@@ -4,14 +4,11 @@ import { wrapLanguageModel, type LanguageModel } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { createOllama } from "ai-sdk-ollama";
 import type { InferenceMode } from "./types";
+import { settings } from "../config/settings";
 import { aiSession } from "../ai/session";
 import { contextOptimizer } from "./cache/context-optimizer";
 import { macHardware } from "./hardware";
 import { metricsCollector } from "./telemetry/metrics-collector";
-
-const openRouter = createOpenRouter({
-  apiKey: process.env.OPENROUTER_API_KEY || "",
-});
 
 /**
  * The Ollama provider drops the caller's abort signal, so a cancelled answer
@@ -44,6 +41,7 @@ export function createInferenceModel(mode?: InferenceMode): LanguageModel {
   let contextWindow = CLOUD_CONTEXT_TOKENS;
   if (provider === "openrouter") {
     // Most providers reuse a repeated prompt start by themselves. Anthropic models need asking.
+    const openRouter = createOpenRouter({ apiKey: settings().keys.openrouter ?? "" });
     baseModel = openRouter(
       modelName,
       modelName.startsWith("anthropic/") ? { cache_control: { type: "ephemeral" } } : {},

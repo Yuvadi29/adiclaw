@@ -1,6 +1,7 @@
 import { extractJsonMiddleware, Output, stepCountIs, streamText, wrapLanguageModel } from "ai";
 import { z } from "zod";
 import { getAgentModel } from "../../ai/ai.config";
+import { settings } from "../../config/settings";
 import { activity } from "../../tui/activity";
 import { createReadTools } from "../agent/agent-tools";
 import { ToolExecutor } from "../agent/tool-executor";
@@ -35,7 +36,7 @@ export async function generatePlan(goal: string, signal?: AbortSignal): Promise<
         model: wrapLanguageModel({ model: getAgentModel("plan") as any, middleware: extractJsonMiddleware() }),
         tools: {
             ...createReadTools(new ToolExecutor(root)).tools,
-            ...(process.env.FIRECRAWL_API_KEY ? createWebTools() : {}),
+            ...(settings().keys.firecrawl ? createWebTools() : {}),
         },
         stopWhen: stepCountIs(20),
         system: INSTRUCTIONS(root),

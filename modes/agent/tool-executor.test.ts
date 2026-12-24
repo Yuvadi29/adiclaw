@@ -3,12 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildFileContents } from "../../input/build-file-contents";
+import { loadSettings, setSettings } from "../../config/settings";
 import { ToolExecutor } from "./tool-executor";
 
 let base: string;
 let root: string;
 let executor: ToolExecutor;
-const savedVault = process.env.OBSIDIAN_VAULT;
 
 const at = (rel: string) => path.join(root, rel);
 const read = (rel: string) => fs.readFileSync(at(rel), "utf8");
@@ -24,8 +24,7 @@ beforeEach(() => {
     executor = new ToolExecutor(root);
 });
 afterEach(() => {
-    if (savedVault === undefined) delete process.env.OBSIDIAN_VAULT;
-    else process.env.OBSIDIAN_VAULT = savedVault;
+    setSettings();
     fs.rmSync(base, { recursive: true, force: true });
 });
 
@@ -181,7 +180,7 @@ describe("finding", () => {
     });
 
     test("an Obsidian query cannot run a command", async () => {
-        process.env.OBSIDIAN_VAULT = root;
+        setSettings({ ...loadSettings({ dir: base, cwd: base, env: {} }), obsidianVault: root });
         await executor.searchObsidian(`$(touch ${at("pwned")})`);
         expect(fs.existsSync(at("pwned"))).toBe(false);
         expect(await executor.searchObsidian("HAY")).toContain("b.ts:1:hay");

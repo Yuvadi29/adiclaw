@@ -63,7 +63,7 @@ The system prompt and tool list stay the same between turns, so the model can re
 | `/think [on\|off]` | Reasoning for local thinking models. Off is faster |
 | `/model [name]` | Switch model |
 | `/inference` | Timing and cache figures; `/inference warmup` loads the model |
-| `/youtube` | Coding Adda YouTube dashboard |
+| `/youtube` | Your YouTube channel's statistics |
 | `/status` | Session statistics |
 | `/help` | Display command reference and keybindings |
 | `/clear` | Start a new conversation |
@@ -77,7 +77,7 @@ While it works, press **Esc** to interrupt. At the prompt, **Ctrl+C** clears the
 
 - The prompt appears at once. MCP servers connect and the model loads in the background.
 - Local models read the system prompt and tools before your first message.
-- Thinking is off by default for local models, because it means a long wait before the answer. Set `ADICLAW_THINK=1` or use `/think on` for hard tasks.
+- Thinking is off by default for local models, because it means a long wait before the answer. Set `"think": true` or use `/think on` for hard tasks.
 - Install [ripgrep](https://github.com/BurntSushi/ripgrep) for faster search in large projects.
 
 The model sets the ceiling: a small local model answers more slowly, and less well, than a hosted one.
@@ -107,21 +107,39 @@ The model sets the ceiling: a small local model answers more slowly, and less we
    bun install
    ```
 
-3. **Configure Environment Variables:**
-   Create a `.env` file in the root directory:
-   ```env
-   # Local Model Configuration (Ollama)
-   ADICLAW_PROVIDER=ollama
-   ADICLAW_MODEL=gemma4:latest
-
-   # Cloud Model Configuration (OpenRouter)
-   OPENROUTER_API_KEY=your_openrouter_api_key
-   OPENROUTER_DEFAULT_MODEL="openrouter/free"
-
-   # Optional Integrations
-   FIRECRAWL_API_KEY=your_firecrawl_api_key
-   GITHUB_PERSONAL_ACCESS_TOKEN=your_github_token
+3. **Make the `adiclaw` command available:**
+   ```bash
+   bun link
    ```
+
+4. **Choose a model and save your keys:**
+   ```bash
+   adiclaw setup
+   ```
+
+### Settings
+
+Settings live in `~/.adiclaw/`, so they work in every project. `adiclaw setup` writes both files and only you can read them.
+
+`config.json` (every field is optional):
+
+```json
+{
+  "provider": "ollama",
+  "model": "gemma4:latest",
+  "think": false,
+  "obsidianVault": "~/Documents/Notes",
+  "skillsDirs": ["~/my-skills"],
+  "youtube": { "channelId": "UC...", "name": "My Channel" },
+  "permissions": { "allow": ["shell:bun test", "shell:git add"] }
+}
+```
+
+`permissions.allow` lists what never asks: `edit`, `delete`, `tool:<name>`, or `shell:` with a command such as `shell:bun test`. `shell:bun test` also covers `bun test src`, but nothing chained to it.
+
+`.env` holds the keys: `OPENROUTER_API_KEY`, `FIRECRAWL_API_KEY` and `GITHUB_PERSONAL_ACCESS_TOKEN`. Commands the agent runs do not receive keys from this file.
+
+A variable set in your shell (`ADICLAW_PROVIDER`, `ADICLAW_MODEL`, `ADICLAW_THINK` or a key) comes first, then `~/.adiclaw`, then the project's own `.env`.
 
 ---
 
@@ -130,7 +148,8 @@ The model sets the ceiling: a small local model answers more slowly, and less we
 Start it in the project you want to work on:
 
 ```bash
-bun run index.ts
+cd my-project
+adiclaw
 ```
 
 ---
@@ -150,6 +169,7 @@ adiclaw/
 │   └── plan/           # Planner
 ├── mcp/                # GitHub and YouTube integrations
 ├── workspace/          # File walking and protected-file policy
+├── config/             # Settings and keys
 ├── commands/           # Slash commands
 └── tui/                # Prompt, status line, Markdown streaming, Esc
 ```

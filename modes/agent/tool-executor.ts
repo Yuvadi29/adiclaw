@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { settings } from "../../config/settings";
 import { memory } from "../../memory";
 import { isExcluded, resolveInside, type AccessKind } from "../../workspace/policy";
 import { createGlobMatcher, walk } from "../../workspace/workspace";
@@ -331,9 +332,8 @@ export class ToolExecutor {
     // --- Skills ---
 
     private skillRoots(): string[] {
-        const extra = process.env.SKILLS_DIRS?.split(";").map((s) => s.trim()).filter(Boolean) ?? [];
         return [
-            ...extra,
+            ...settings().skillsDirs,
             path.join(homedir(), ".cursor/skills-cursor"),
             path.join(homedir(), ".claude/skills"),
         ];
@@ -358,13 +358,13 @@ export class ToolExecutor {
     // --- Obsidian ---
 
     static obsidianVault(): string | null {
-        const vault = process.env.OBSIDIAN_VAULT || "/Users/adityatrivedi/Desktop/Obsidian/Adi's Doom";
-        return fs.existsSync(vault) ? vault : null;
+        const vault = settings().obsidianVault;
+        return vault && fs.existsSync(vault) ? vault : null;
     }
 
     private vault(): string {
         const vault = ToolExecutor.obsidianVault();
-        if (!vault) throw new Error("Obsidian vault not found. Set OBSIDIAN_VAULT.");
+        if (!vault) throw new Error("Obsidian vault not found. Set it with: adiclaw setup");
         return vault;
     }
 
