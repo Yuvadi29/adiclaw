@@ -1,4 +1,5 @@
-export type InferenceMode = "ask" | "plan" | "agent";
+/** What a request is for. "compact" and "explore" can use a smaller model. */
+export type InferenceMode = "ask" | "plan" | "agent" | "compact" | "explore";
 
 /** Timing and token counts of one model request. Times are in milliseconds. */
 export interface InferenceMetrics {

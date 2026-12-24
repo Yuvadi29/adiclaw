@@ -1,4 +1,4 @@
-import { stepCountIs, streamText, tool, ToolLoopAgent } from "ai";
+import { asSchema, stepCountIs, streamText, tool, ToolLoopAgent } from "ai";
 import chalk from "chalk";
 import { z } from "zod";
 import { getAgentModel } from "../ai/ai.config";
@@ -6,6 +6,8 @@ import { aiSession } from "../ai/session";
 import { sessionTracker } from "../ai/session/session-tracker";
 import { settings } from "../config/settings";
 import { buildSystemPrompt, loadProjectContext, type ProjectContext } from "../context/prompt-builder";
+import { contextWindow, estimateTokens, resolveContextWindow } from "../inference/context-window";
+import { modelFor } from "../inference/adapter";
 import { retrieveMemoryContext } from "../context/retrivers/engine";
 import { buildFileContents } from "../input/build-file-contents";
 import { extractFileMentions } from "../input/file-mentions";
@@ -19,11 +21,15 @@ import { createReadTools, createWriteTools, type ToolSet } from "./agent/agent-t
 import { guardTools, PermissionGate, setKeyboardOwner } from "./agent/permissions";
 import { ToolExecutor } from "./agent/tool-executor";
 import { createWebTools } from "./agent/web-tools";
+import { compact } from "./compact";
+import { SessionStore, type SessionInfo } from "./session-store";
 import { describeError, messageText, runTurn, type TurnResult } from "./run-turn";
 
 export type SessionMode = "agent" | "ask";
 
 const MAX_STEPS = 50;
+/** Compact before a message once this much of the context window is in use. */
+const COMPACT_AT = 0.75;
 
 /** `read_file src/a.ts`: the tool and the one argument that identifies the call. */
 export function describeCall(toolName: string, input: any): string {
@@ -53,18 +59,29 @@ function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
     return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
 }
 
+async function fixedTokens(system: string, tools: Record<string, any>, names: string[]): Promise<number> {
+    const schemas = await Promise.all(names.map((name) => asSchema(tools[name].inputSchema).jsonSchema));
+    return estimateTokens(system) + estimateTokens(names.map((name, i) => [name, tools[name].description, schemas[i]]));
+}
+
 /** One conversation with the model, shared by every mode of the REPL. */
 export class Session {
     mode: SessionMode = "agent";
     private messages: any[] = [];
+    private id: string;
+    /** Tokens of the prompt and tools in the last request, which every request repeats. */
+    private fixedTokens = 0;
+    private readonly store: SessionStore;
     private project: Promise<ProjectContext>;
     private readonly executor: ToolExecutor;
     private readonly gate = new PermissionGate(undefined, settings().allow);
     private readonly activeIntegrations = new Set<string>();
     private readonly knownMemories = new Set<string>();
 
-    constructor(private readonly root: string = process.cwd()) {
+    constructor(private readonly root: string = process.cwd(), store?: SessionStore) {
         this.executor = new ToolExecutor(root);
+        this.store = store ?? new SessionStore(root);
+        this.id = this.store.newId();
         this.project = loadProjectContext(root);
     }
 
@@ -75,10 +92,73 @@ export class Session {
     /** Forget the conversation and the permissions given in it. */
     reset() {
         this.messages = [];
+        this.id = this.store.newId();
         this.gate.reset();
         this.activeIntegrations.clear();
         this.knownMemories.clear();
         this.project = loadProjectContext(this.root);
+    }
+
+    savedSessions(): SessionInfo[] {
+        return this.store.list();
+    }
+
+    /** Carry on a saved conversation of this project. */
+    resume(id: string) {
+        const messages = this.store.load(id);
+        this.reset();
+        this.id = id;
+        this.messages = messages;
+    }
+
+    /** The last few exchanges, to show where a resumed conversation stopped. */
+    recap(count = 4): { role: string; text: string }[] {
+        return this.messages
+            .map((m) => ({ role: m.role, text: messageText(m) }))
+            .filter((m) => m.role !== "tool" && m.text)
+            .slice(-count);
+    }
+
+    /** Estimated context use. The prompt and tools are counted from the first message on. */
+    contextUse() {
+        const conversation = estimateTokens(this.messages);
+        return { fixed: this.fixedTokens, conversation, window: contextWindow() };
+    }
+
+    /** Summarise the conversation to free context. Returns the tokens before and after. */
+    async compact(focus?: string, signal?: AbortSignal): Promise<{ before: number; after: number }> {
+        const before = estimateTokens(this.messages);
+        const model = modelFor("compact");
+        const window = await resolveContextWindow({ provider: aiSession.get().provider, model });
+        const messages = await compact(this.messages, { window, focus, signal });
+        const after = estimateTokens(messages);
+        if (after >= before) throw new Error("the conversation is already short");
+        this.messages = messages;
+        this.store.replace(this.id, messages);
+        this.knownMemories.clear(); // the summary may have dropped them
+        return { before, after };
+    }
+
+    private async compactIfNeeded(signal: AbortSignal) {
+        const { fixed, conversation, window } = this.contextUse();
+        if (this.messages.length < 4 || fixed + conversation < window * COMPACT_AT) return;
+        activity.update("Summarising the conversation to free context");
+        try {
+            const { before, after } = await this.compact(undefined, signal);
+            activity.print(chalk.dim(`  Summarised the conversation: ${before} → ${after} tokens`));
+        } catch (error) {
+            // Old tool results are still shortened to fit, so carry on without a summary
+            if (!signal.aborted) activity.print(chalk.yellow(`  Could not summarise the conversation: ${stripControl(describeError(error))}`));
+        }
+        activity.update("Thinking");
+    }
+
+    private saveNew(from: number) {
+        try {
+            this.store.append(this.id, this.messages.slice(from));
+        } catch (error) {
+            activity.print(chalk.yellow(`  This conversation is not being saved: ${stripControl(describeError(error))}`));
+        }
     }
 
     undo() {
@@ -131,6 +211,8 @@ export class Session {
         try {
             const prepared = await this.prepareInput(input);
             const { system, tools, activeTools } = await this.setup(mode, input);
+            await this.compactIfNeeded(controller.signal);
+            const saved = this.messages.length;
             const agent = new ToolLoopAgent({
                 model: getAgentModel(mode),
                 stopWhen: stepCountIs(MAX_STEPS),
@@ -147,6 +229,7 @@ export class Session {
                 onPart: (part) => this.render(part, markdown),
             });
             this.messages = turn.messages;
+            this.saveNew(saved);
             markdown.flush();
 
             if (turn.interrupted) activity.print(chalk.yellow("\n■ Interrupted. Tell me what to do differently."));
@@ -265,11 +348,11 @@ export class Session {
             }
         }
 
-        return {
-            system: buildSystemPrompt(await this.project, { readOnly, integrations }),
-            tools,
-            activeTools: () => [...Object.keys(own), ...[...loaded.values()].flat()],
-        };
+        const system = buildSystemPrompt(await this.project, { readOnly, integrations });
+        const activeTools = () => [...Object.keys(own), ...[...loaded.values()].flat()];
+        await resolveContextWindow(); // before the model is created: Ollama reloads if the size changes
+        this.fixedTokens = await fixedTokens(system, tools, activeTools());
+        return { system, tools, activeTools };
     }
 
     private tasksTool() {

@@ -11,6 +11,8 @@ const fileSchema = z
         provider: z.enum(["ollama", "openrouter"]).optional(),
         model: z.string().min(1).optional(),
         think: z.boolean().optional(),
+        smallModel: z.string().min(1).optional(),
+        contextWindow: z.number().int().min(4096).optional(),
         obsidianVault: z.string().min(1).optional(),
         skillsDirs: z.array(z.string().min(1)).optional(),
         youtube: z.object({ channelId: z.string().min(1), name: z.string().optional() }).optional(),
@@ -33,6 +35,10 @@ export interface Settings {
     providerName: string;
     model: string;
     think: boolean;
+    /** Cheaper model of the same provider, for summaries and exploring. */
+    smallModel?: string;
+    /** Upper limit in tokens. For Ollama this is also what gets allocated. */
+    contextWindow?: number;
     /** Held here and not in process.env, so commands the agent runs do not inherit them. */
     keys: Partial<Record<KeyName, string>>;
     obsidianVault?: string;
@@ -165,6 +171,8 @@ export function loadSettings(location: SettingsLocation = {}): Settings {
         providerName: PROVIDER_NAMES[provider],
         model: pick("ADICLAW_MODEL", savedModel) ?? DEFAULT_MODELS[provider],
         think: think === "1" || think === "true",
+        smallModel: file?.provider === undefined || file.provider === provider ? file?.smallModel : undefined,
+        contextWindow: file?.contextWindow,
         keys,
         // Folders come from config.json only. From a project's .env, they could
         // point the notes and skills tools at any file on the machine.
