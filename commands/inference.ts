@@ -1,97 +1,36 @@
 import chalk from "chalk";
 import type { Command } from "./types";
 import { aiSession } from "../ai/session";
-import { inferenceEngine } from "../inference";
-import { modelRouter } from "../inference/router/model-router";
-import { modelManager } from "../inference/manager";
-
-function visibleLength(str: string): number {
-  return str.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "").length;
-}
+import { metricsCollector } from "../inference/telemetry/metrics-collector";
+import { getSession } from "../modes/session";
 
 export const inferenceCommand: Command = {
-  name: "inference",
-  aliases: ["inf", "engine"],
-  description: "Inspect inference engine performance, TTFT, TPS, KV cache, and runtime status",
+    name: "inference",
+    aliases: ["inf"],
+    description: "Show response times and cache use, or load the model: /inference warmup",
 
-  async execute(args) {
-    const sub = (args[0] || "").toLowerCase();
+    async execute(args) {
+        const { providerName, model, provider } = aiSession.get();
+        if (args[0] === "warmup") {
+            if (provider !== "ollama") {
+                console.log(chalk.dim("  Only local models need warming up.\n"));
+                return;
+            }
+            const started = Date.now();
+            const ok = await getSession().prewarm();
+            console.log(ok
+                ? chalk.green(`  ✔ ${model} is ready (${((Date.now() - started) / 1000).toFixed(1)}s)\n`)
+                : chalk.red(`  ✖ Could not load ${model}. Is Ollama running, and is the model pulled?\n`));
+            return;
+        }
 
-    if (sub === "warmup" || sub === "prewarm") {
-      process.stdout.write(chalk.cyan("⚡ Pre-warming model weights into unified memory...\n"));
-      const res = await modelManager.warmup(aiSession.get().model, aiSession.get().provider);
-      if (res.success) {
-        console.log(chalk.green(`✔ Pre-warmed model '${res.model}' on '${res.provider}' in ${res.durationMs}ms\n`));
-      } else {
-        console.log(chalk.yellow(`⚠ Pre-warm completed or skipped (${res.durationMs}ms)\n`));
-      }
-      return;
-    }
-
-    const status = inferenceEngine.getStatus();
-    const health = await modelRouter.checkHealth();
-
-    const width = 68;
-    const border = chalk.hex("#06B6D4");
-    const header = chalk.hex("#22D3EE").bold;
-    const label = (txt: string) => chalk.dim(txt.padEnd(20));
-    const val = (txt: string) => chalk.whiteBright(txt);
-
-    const padLine = (content: string) => {
-      const visLen = visibleLength(content);
-      const padding = Math.max(0, width - 4 - visLen);
-      return border("│ ") + content + " ".repeat(padding) + border(" │");
-    };
-
-    console.log();
-    console.log(border("╭" + "─".repeat(width - 2) + "╮"));
-
-    // Header
-    const headerText = "⚡ AdiClaw Dedicated Inference Engine";
-    const hVis = visibleLength(headerText);
-    const headerPaddingLeft = Math.floor((width - 2 - hVis) / 2);
-    const headerPaddingRight = width - 2 - hVis - headerPaddingLeft;
-    console.log(
-      border("│") +
-        " ".repeat(headerPaddingLeft) +
-        header(headerText) +
-        " ".repeat(headerPaddingRight) +
-        border("│")
-    );
-    console.log(border("├" + "─".repeat(width - 2) + "┤"));
-
-    // Performance Section
-    console.log(padLine(chalk.cyan.bold("🚀 LATENCY & THROUGHPUT")));
-    const ttftDisplay = status.averageTTFT > 0 ? `${status.averageTTFT} ms` : "Warmup pending";
-    const tpsDisplay = status.averageTPS > 0 ? `${status.averageTPS} tok/s` : "Awaiting requests";
-    console.log(padLine(`  ${label("Avg Time to 1st Token:")} ${chalk.greenBright.bold(ttftDisplay)}`));
-    console.log(padLine(`  ${label("Avg Tokens Per Sec:")} ${chalk.yellowBright.bold(tpsDisplay)}`));
-    console.log(padLine(`  ${label("Active / Total Reqs:")} ${val(`${status.activeRequests} active • ${status.totalRequests} total`)}`));
-
-    console.log(border("├" + "─".repeat(width - 2) + "┤"));
-
-    // Context & Prefix Cache Section
-    console.log(padLine(chalk.magenta.bold("🧠 CONTEXT REUSE & KV CACHE")));
-    console.log(padLine(`  ${label("Prefix Cache Hit Rate:")} ${chalk.cyanBright.bold(`${status.cacheHitRate}%`)} ${chalk.dim("(reported by the provider)")}`));
-    console.log(padLine(`  ${label("Tokens Reused / Saved:")} ${chalk.greenBright.bold(status.totalCachedTokens.toLocaleString())} tokens`));
-
-    console.log(border("├" + "─".repeat(width - 2) + "┤"));
-
-    // Runtimes Section
-    console.log(padLine(chalk.blueBright.bold("🔌 RUNTIMES & MODEL STATE")));
-    console.log(padLine(`  ${label("Active Provider:")} ${chalk.white.bold(status.activeProvider.toUpperCase())}`));
-    console.log(padLine(`  ${label("Active Model:")} ${val(status.activeModel || "default")}`));
-    console.log(padLine(`  ${label("Weight Pre-warmed:")} ${status.isPrewarmed ? chalk.greenBright("✔ In Memory / VRAM") : chalk.yellow("○ Cold Start")}`));
-
-    const ollamaStatus = health.ollama ? chalk.green("✔ Online") : chalk.red("✘ Offline");
-    const llamaStatus = health.llamacpp ? chalk.green("✔ Online (:8080)") : chalk.dim("○ Standby");
-    const openrouterStatus = health.openrouter ? chalk.green("✔ Ready (API Key)") : chalk.dim("○ No Key");
-
-    console.log(padLine(`  ${label("Ollama Daemon:")} ${ollamaStatus}`));
-    console.log(padLine(`  ${label("Local llama.cpp:")} ${llamaStatus}`));
-    console.log(padLine(`  ${label("OpenRouter Cloud:")} ${openrouterStatus}`));
-
-    console.log(border("╰" + "─".repeat(width - 2) + "╯"));
-    console.log(chalk.dim("  Commands: /inference warmup\n"));
-  },
+        const status = metricsCollector.getStatus();
+        const row = (label: string, value: string) => console.log(`  ${chalk.dim(label.padEnd(24))}${value}`);
+        console.log(`\n  ${chalk.bold(`${providerName} · ${model}`)}`);
+        row("Time to first token", status.averageTTFT ? `${status.averageTTFT} ms` : "no requests yet");
+        row("Tokens per second", status.averageTPS ? String(status.averageTPS) : "no requests yet");
+        row("Input reused from cache", `${status.cacheHitRate}% (as reported by the provider)`);
+        row("Requests", `${status.completedRequests} done, ${status.failedRequests} failed, ${status.cancelledRequests} stopped`);
+        console.log();
+    },
 };

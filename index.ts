@@ -8,7 +8,7 @@ setupShutdownHandlers();
 
 const program = new Command();
 
-program.name("adiclaw").description("AdiClaw CLI Tool").version("0.0.1");
+program.name("adiclaw").description("AdiClaw CLI Tool").version("0.1.0");
 
 program
   .command("new")

@@ -4,7 +4,7 @@ import { aiSession } from "../ai/session";
 import { sessionTracker } from "../ai/session/session-tracker";
 import { workspace } from "../workspace/index";
 
-import { inferenceEngine } from "../inference";
+import { metricsCollector } from "../inference/telemetry/metrics-collector";
 
 function visibleLength(str: string): number {
     // Strip ANSI escape codes to get accurate visible character length
@@ -19,7 +19,7 @@ export const statusCommand: Command = {
         const sess = aiSession.get();
         const metrics = sessionTracker.get();
         const stats = workspace.getStats();
-        const infStatus = inferenceEngine.getStatus();
+        const infStatus = metricsCollector.getStatus();
 
         const elapsed = Date.now() - metrics.startedAt;
         const mins = Math.floor(elapsed / 60_000);

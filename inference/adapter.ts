@@ -85,30 +85,29 @@ export function createInferenceModel(mode?: InferenceMode): LanguageModel {
 
       wrapStream: async ({ doStream, params }) => {
         const requestId = `inf_${randomUUID()}`;
-        metricsCollector.initRequest(requestId, provider as any, modelName);
+        metricsCollector.start(requestId, modelName);
 
         let result;
         try {
           result = await abortSignals.run(params.abortSignal, () => doStream());
         } catch (error) {
-          metricsCollector.recordFailure(requestId, params.abortSignal?.aborted);
+          metricsCollector.fail(requestId, params.abortSignal?.aborted);
           throw error;
         }
 
         const timing = new TransformStream({
           transform(chunk: any, controller) {
             if (chunk.type === "text-delta" || chunk.type === "reasoning-delta" || chunk.type === "tool-call") {
-              metricsCollector.recordFirstToken(requestId);
+              metricsCollector.firstToken(requestId);
             } else if (chunk.type === "finish") {
-              const input = chunk.usage?.inputTokens;
-              const output = chunk.usage?.outputTokens?.total;
-              metricsCollector.recordCompletion(requestId, {
-                input: input?.total,
-                output,
-                total: (input?.total ?? 0) + (output ?? 0),
-                cached: input?.cacheRead ?? 0,
-                cacheHit: (input?.cacheRead ?? 0) > 0,
+              const { inputTokens, outputTokens } = chunk.usage ?? {};
+              metricsCollector.complete(requestId, {
+                input: inputTokens?.total,
+                output: outputTokens?.total,
+                cached: inputTokens?.cacheRead,
               });
+            } else if (chunk.type === "error") {
+              metricsCollector.fail(requestId, params.abortSignal?.aborted);
             }
             controller.enqueue(chunk);
           },

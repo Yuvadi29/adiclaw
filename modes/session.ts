@@ -98,8 +98,9 @@ export class Session {
      * Load the model and let it read the system prompt and tools before the
      * first message. Local models only: a cloud call would cost money.
      */
-    async prewarm(): Promise<void> {
-        if (aiSession.get().provider !== "ollama") return;
+    async prewarm(): Promise<boolean> {
+        if (aiSession.get().provider !== "ollama") return false;
+        let ok = true;
         const { system, tools, activeTools } = await this.setup(this.mode);
         const result = streamText({
             model: getAgentModel(this.mode),
@@ -109,9 +110,10 @@ export class Session {
             prompt: "hi",
             maxOutputTokens: 1,
             maxRetries: 0,
-            onError: () => { }, // the first real message will report it
+            onError: () => { ok = false; }, // the first real message will report it
         });
         await result.consumeStream();
+        return ok;
     }
 
     async send(input: string, mode: SessionMode = this.mode): Promise<TurnResult> {

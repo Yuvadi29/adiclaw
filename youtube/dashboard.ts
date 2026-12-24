@@ -220,8 +220,8 @@ function combineSideBySide(
   gap = 2,
 ): string[] {
   const maxRows = Math.max(leftLines.length, rightLines.length);
-  const leftWidth = leftLines.length > 0 ? visibleLength(leftLines[0]) : 0;
-  const rightWidth = rightLines.length > 0 ? visibleLength(rightLines[0]) : 0;
+  const leftWidth = visibleLength(leftLines[0] ?? "");
+  const rightWidth = visibleLength(rightLines[0] ?? "");
 
   const result: string[] = [];
   const spacer = " ".repeat(gap);

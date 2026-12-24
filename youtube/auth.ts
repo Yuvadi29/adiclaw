@@ -1,11 +1,13 @@
 import { loadGoogle } from "./google";
-import type { OAuth2Client } from "google-auth-library";
+import type { Auth } from "googleapis";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import http from "node:http";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
+
+type OAuth2Client = Auth.OAuth2Client;
 
 const YOUTUBE_DIR = path.join(os.homedir(), ".adiclaw", "youtube");
 
@@ -36,14 +38,7 @@ interface GoogleCredentialFile {
   };
 }
 
-interface StoredToken {
-  access_token?: string;
-  refresh_token?: string;
-  scope?: string;
-  token_type?: string;
-  expiry_date?: number;
-  id_token?: string;
-}
+type StoredToken = Auth.Credentials;
 
 function ensureDirectory(): void {
   fs.mkdirSync(YOUTUBE_DIR, {
@@ -357,7 +352,7 @@ async function authorize(): Promise<OAuth2Client> {
 
           state,
 
-          code_challenge_method: "S256",
+          code_challenge_method: "S256" as Auth.CodeChallengeMethod,
 
           code_challenge: codeChallenge,
         });

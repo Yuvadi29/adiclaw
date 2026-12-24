@@ -46,7 +46,7 @@ export async function renderTerminalThumbnail(
     } else if (Buffer.isBuffer(imageUrlOrBuffer)) {
       buffer = imageUrlOrBuffer;
     } else {
-      buffer = Buffer.from(imageUrlOrBuffer);
+      buffer = Buffer.from(imageUrlOrBuffer as Uint8Array);
     }
 
     if (!buffer) {
