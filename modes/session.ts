@@ -17,8 +17,10 @@ import { listenForInterrupt } from "../tui/interrupt";
 import { MarkdownStream } from "../tui/stream-markdown";
 import { renderTerminalMarkdown } from "../tui/terminal-md";
 import { stripControl } from "../tui/text";
+import { createExploreTool } from "./agent/explore";
+import { withPostHooks, withPreHooks } from "./agent/hooks";
 import { createReadTools, createWriteTools, type ToolSet } from "./agent/agent-tools";
-import { guardTools, PermissionGate, setKeyboardOwner } from "./agent/permissions";
+import { guardTools, PermissionGate, setKeyboardOwner, type ToolPolicy } from "./agent/permissions";
 import { ToolExecutor } from "./agent/tool-executor";
 import { createWebTools } from "./agent/web-tools";
 import { compact } from "./compact";
@@ -33,7 +35,7 @@ const COMPACT_AT = 0.75;
 
 /** `read_file src/a.ts`: the tool and the one argument that identifies the call. */
 export function describeCall(toolName: string, input: any): string {
-    const value = ["path", "command", "pattern", "query", "url", "notePath", "name"]
+    const value = ["path", "command", "pattern", "query", "url", "notePath", "name", "task"]
         .map((key) => input?.[key])
         .find((v) => typeof v === "string");
     const line = value ? stripControl(value).replace(/\s+/g, " ") : "";
@@ -241,7 +243,7 @@ export class Session {
             setKeyboardOwner(undefined);
             activity.stop();
             sessionTracker.endTurn();
-            process.stdout.write("\n");
+            if (!activity.silent) process.stdout.write("\n");
         }
     }
 
@@ -312,6 +314,12 @@ export class Session {
                 policies[name] = "auto";
             }
         }
+        // Everything so far that needs no approval can only read, so a subagent may have it
+        const researchTools = Object.fromEntries(
+            Object.entries(own).filter(([name]) => policies[name] === "auto" && name !== "save_memory"),
+        );
+        own.explore = createExploreTool(this.root, this.guard(researchTools, policies), describeCall);
+        policies.explore = "auto";
         if (!readOnly) {
             own.manage_tasks = this.tasksTool();
             policies.manage_tasks = "auto";
@@ -323,21 +331,23 @@ export class Session {
         const load = async (name: string) => {
             const added = await loadIntegration(name, { readOnly });
             const names = Object.keys(added).filter((n) => !Object.hasOwn(own, n));
-            const mcpPolicies = readOnly ? added : await loadIntegration(name, { readOnly: true });
-            const auto = Object.fromEntries(Object.keys(mcpPolicies).map((n) => [n, "auto" as const]));
-            Object.assign(tools, guardTools(Object.fromEntries(names.map((n) => [n, added[n]])), auto, this.gate));
+            const reading = await loadIntegration(name, { readOnly: true });
+            const auto = Object.fromEntries(Object.keys(reading).map((n) => [n, "auto" as const]));
+            Object.assign(tools, this.guard(Object.fromEntries(names.map((n) => [n, added[n]])), auto));
             loaded.set(name, names);
             this.activeIntegrations.add(name);
             return names;
         };
 
-        own.use_integration = tool({
-            description: "Load the tools of an integration so you can call them in the next step.",
-            inputSchema: z.object({ name: z.string().describe(integrations.join(" or ")) }),
-            execute: async ({ name }) => `Loaded: ${(await load(name)).join(", ")}`,
-        });
-        policies.use_integration = "auto";
-        Object.assign(tools, guardTools(own, policies, this.gate));
+        if (integrations.length > 0) {
+            own.use_integration = tool({
+                description: "Load the tools of an integration so you can call them in the next step.",
+                inputSchema: z.object({ name: z.string().describe(integrations.join(" or ")) }),
+                execute: async ({ name }) => `Loaded: ${(await load(name)).join(", ")}`,
+            });
+            policies.use_integration = "auto";
+        }
+        Object.assign(tools, this.guard(own, policies));
 
         // Skip the extra step when the message already names an integration
         for (const name of integrations) {
@@ -353,6 +363,15 @@ export class Session {
         await resolveContextWindow(); // before the model is created: Ollama reloads if the size changes
         this.fixedTokens = await fixedTokens(system, tools, activeTools());
         return { system, tools, activeTools };
+    }
+
+    /** Hooks and permissions around a set of tools. Hooks after a call run before the next change. */
+    private guard(tools: Record<string, any>, policies: Record<string, ToolPolicy>) {
+        const { preToolUse, postToolUse } = settings().hooks;
+        const hooked = withPostHooks(tools, postToolUse, this.root, async (name, input) => {
+            if (name === "edit_file" || name === "write_file") await this.executor.acceptCurrent(input.path);
+        });
+        return withPreHooks(guardTools(hooked, policies, this.gate), preToolUse, this.root);
     }
 
     private tasksTool() {

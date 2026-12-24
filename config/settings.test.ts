@@ -62,6 +62,18 @@ describe("settings", () => {
     });
 });
 
+test("sandbox, hooks and servers", () => {
+    const hook = { tool: "edit_file", command: "true" };
+    config({ sandbox: { network: false }, hooks: { postToolUse: [hook] }, mcpServers: { docs: { url: "https://example.com/mcp" } } });
+    expect(load()).toMatchObject({ sandbox: { network: false }, hooks: { preToolUse: [], postToolUse: [hook] }, mcpServers: { docs: {} }, warnings: [] });
+    config({ sandbox: true });
+    expect(load().sandbox).toEqual({ network: true });
+    config({ sandbox: false });
+    expect(load().sandbox).toBeUndefined();
+    config({ mcpServers: { bad: {} } });
+    expect(load().warnings[0]).toContain("either a command or a url");
+});
+
 describe("saving", () => {
     test("files are private, and other content is kept", () => {
         fs.writeFileSync(path.join(dir, ".env"), "# note\nOTHER=1\nOPENROUTER_API_KEY=old\n");

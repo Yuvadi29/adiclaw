@@ -6,6 +6,7 @@ import { memory } from "../../memory";
 import { isExcluded, resolveInside, type AccessKind } from "../../workspace/policy";
 import { createGlobMatcher, walk } from "../../workspace/workspace";
 import { sessionTracker } from "../../ai/session/session-tracker";
+import { sandboxCommand } from "./sandbox";
 import { run } from "./shell";
 
 const MAX_READ_LINES = 2_000;
@@ -291,6 +292,13 @@ export class ToolExecutor {
         turn.set(change.path, { before: earlier ? earlier.before : change.before, after: change.after });
     }
 
+    /** Take in changes that a hook, such as a formatter, made to a file after the agent's edit. */
+    async acceptCurrent(rel: string) {
+        const abs = this.resolve(rel, "hook");
+        const checkpoint = this.checkpoints.at(-1)?.get(this.toRel(abs));
+        if (checkpoint) checkpoint.after = await this.readText(abs, rel, "hook");
+    }
+
     /** Put back the files from the last turn that changed any. Shell effects are not covered. */
     async undo(): Promise<{ restored: string[]; skipped: string[] }> {
         let turn = this.checkpoints.pop();
@@ -319,7 +327,9 @@ export class ToolExecutor {
 
     async shell(command: string, options: ShellOptions = {}): Promise<string> {
         sessionTracker.incrementShellCommands();
-        const { output, exitCode, timedOut } = await run(command, undefined, {
+        const { sandbox } = settings();
+        const { program, args } = sandbox ? sandboxCommand(command, this.root, sandbox) : { program: command, args: undefined };
+        const { output, exitCode, timedOut } = await run(program, args, {
             cwd: this.root,
             timeoutMs: options.timeoutSeconds ? options.timeoutSeconds * 1000 : undefined,
             signal: options.signal,
@@ -343,7 +353,7 @@ export class ToolExecutor {
         const found: string[] = [];
         for (const root of this.skillRoots()) {
             if (!fs.existsSync(root)) continue;
-            found.push(...(await walk(root)).files.filter((f) => f.name === "SKILL.md").map((f) => f.path));
+            found.push(...(await walk(root, { gitignore: false })).files.filter((f) => f.name === "SKILL.md").map((f) => f.path));
         }
         return capped(found.sort(), "(none)");
     }

@@ -4,7 +4,22 @@ import path from "node:path";
 import { parseEnv } from "node:util";
 import { z } from "zod";
 import type { AIProvider } from "../ai/provider";
+import type { MCPServerConfig } from "../mcp/runtime/client";
+import type { Hooks } from "../modes/agent/hooks";
+import type { SandboxSettings } from "../modes/agent/sandbox";
 import { commandRule } from "../modes/agent/shell";
+
+const hookSchema = z.array(z.object({ tool: z.string().min(1), command: z.string().min(1) }));
+const serverSchema = z
+    .object({
+        command: z.string().min(1).optional(),
+        args: z.array(z.string()).optional(),
+        env: z.record(z.string()).optional(),
+        url: z.string().url().optional(),
+        headers: z.record(z.string()).optional(),
+        readOnlyTools: z.array(z.string()).optional(),
+    })
+    .refine((s) => Boolean(s.command) !== Boolean(s.url), "needs either a command or a url");
 
 const fileSchema = z
     .object({
@@ -17,6 +32,9 @@ const fileSchema = z
         skillsDirs: z.array(z.string().min(1)).optional(),
         youtube: z.object({ channelId: z.string().min(1), name: z.string().optional() }).optional(),
         permissions: z.object({ allow: z.array(z.string()).optional() }).optional(),
+        sandbox: z.union([z.boolean(), z.object({ network: z.boolean().optional() })]).optional(),
+        hooks: z.object({ preToolUse: hookSchema.optional(), postToolUse: hookSchema.optional() }).optional(),
+        mcpServers: z.record(z.string().regex(/^[a-z][a-z0-9_-]{0,30}$/, "use lower-case letters, digits, - and _"), serverSchema).optional(),
     })
     .passthrough(); // keep settings from newer versions when saving
 
@@ -46,6 +64,10 @@ export interface Settings {
     youtube?: { channelId: string; name: string };
     /** Permission rules that never ask. */
     allow: string[];
+    /** Set when shell commands must run in the sandbox. */
+    sandbox?: SandboxSettings;
+    hooks: Hooks;
+    mcpServers: Record<string, MCPServerConfig>;
     /** Whether config.json exists. */
     configured: boolean;
     /** Problems to tell the user about. Bad settings are ignored, never fatal. */
@@ -110,8 +132,8 @@ function projectEnvText(cwd: string): string {
         .join("\n");
 }
 
-/** The key a rule in `permissions.allow` stands for, or undefined if it could never match. */
-function isUsableRule(rule: string): boolean {
+/** Whether a permission rule can match exactly what it says. */
+export function isUsableRule(rule: string): boolean {
     if (rule === "edit" || rule === "delete" || /^tool:\w+$/.test(rule)) return true;
     return rule.startsWith("shell:") && commandRule(rule.slice("shell:".length)).key === rule;
 }
@@ -180,6 +202,9 @@ export function loadSettings(location: SettingsLocation = {}): Settings {
         skillsDirs: (file?.skillsDirs ?? []).map(expandHome),
         youtube: file?.youtube && { channelId: file.youtube.channelId, name: file.youtube.name || "your channel" },
         allow: rules.filter(isUsableRule),
+        sandbox: file?.sandbox ? { network: file.sandbox === true || file.sandbox.network !== false } : undefined,
+        hooks: { preToolUse: file?.hooks?.preToolUse ?? [], postToolUse: file?.hooks?.postToolUse ?? [] },
+        mcpServers: file?.mcpServers ?? {},
         configured: file !== undefined || warnings.length > 0,
         warnings,
     };

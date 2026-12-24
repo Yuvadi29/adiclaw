@@ -175,4 +175,23 @@ describe("Session", () => {
         await expect(session.compact()).rejects.toThrow("empty summary");
         expect(session.recap(9).length).toBe(4);
     });
+
+    test("a subagent researches in its own context and only its report comes back", async () => {
+        const session = newSession();
+        fs.writeFileSync(path.join(root, "secret-detail.txt"), "LONG FILE CONTENT");
+        replies = [
+            callTool("explore", { task: "find the detail" }),
+            callTool("read_file", { path: "secret-detail.txt" }), // the subagent's first step
+            say("REPORT: it is in secret-detail.txt"), // its report
+            say("done"),
+        ];
+        await session.send("where is the detail?", "agent");
+
+        expect(toolNames(requests[1])).toContain("grep");
+        for (const name of ["explore", "edit_file", "execute_shell", "save_memory"]) expect(toolNames(requests[1])).not.toContain(name);
+        expect(JSON.stringify(requests[1].prompt)).not.toContain("where is the detail?");
+        const last = JSON.stringify(requests[3].prompt);
+        expect(last).toContain("REPORT: it is in secret-detail.txt");
+        expect(last).not.toContain("LONG FILE CONTENT");
+    });
 });

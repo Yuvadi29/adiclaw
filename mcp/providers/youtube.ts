@@ -1,4 +1,3 @@
-import { tool } from "ai";
 import { z } from "zod";
 import { getMyChannel, youtubeChannel } from "../../youtube/channel";
 import { getChannelAnalytics } from "../../youtube/analytics";
@@ -734,20 +733,3 @@ export const youtubeMCPProvider: MCPProvider = {
     }));
   },
 };
-
-export function createYouTubeMCPProvider(): MCPProvider {
-  return youtubeMCPProvider;
-}
-
-export function createYouTubeTools() {
-  const tools: Record<string, any> = {};
-  for (const [key, def] of Object.entries(rawYouTubeTools)) {
-    tools[key] = tool({
-      description: def.description,
-      inputSchema: def.schema,
-      execute: def.execute as any,
-    });
-  }
-  return tools;
-}
-

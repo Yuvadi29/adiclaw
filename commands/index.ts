@@ -22,6 +22,7 @@ import { thinkCommand } from "./think";
 import { compactCommand } from "./compact";
 import { contextCommand } from "./context";
 import { resumeCommand } from "./resume";
+import { mcpCommand } from "./mcp";
 
 registry.register(helpCommand);
 registry.register(modelCommand);
@@ -36,6 +37,7 @@ registry.register(contextCommand);
 registry.register(undoCommand);
 registry.register(saveCommand);
 registry.register(thinkCommand);
+registry.register(mcpCommand);
 registry.register(statusCommand);
 registry.register(clearCommand);
 registry.register(exitCommand);

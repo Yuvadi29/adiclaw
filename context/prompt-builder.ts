@@ -25,7 +25,7 @@ export async function loadProjectContext(root: string): Promise<ProjectContext> 
 
 async function gitSummary(root: string): Promise<string | undefined> {
   try {
-    const result = await run("git", ["status", "--short", "--branch"], { cwd: root, timeoutMs: 3_000 });
+    const result = await run("git", ["-c", "core.fsmonitor=false", "status", "--short", "--branch"], { cwd: root, timeoutMs: 3_000 });
     if (result.exitCode !== 0) return undefined;
     const lines = result.output.trim().split("\n");
     return lines.length > 20 ? [...lines.slice(0, 20), `… ${lines.length - 20} more`].join("\n") : lines.join("\n");

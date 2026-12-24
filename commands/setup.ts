@@ -107,6 +107,6 @@ export async function runSetup() {
         outro(`Saved in ${chalk.cyan(dir)}. Run adiclaw in any project.`);
     } catch (error) {
         if (!(error instanceof Cancelled)) throw error;
-        cancel("Nothing was changed.");
+        cancel("Nothing was changed. Run `adiclaw setup` when you are ready.");
     }
 }

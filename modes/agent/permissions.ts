@@ -37,7 +37,10 @@ export function setKeyboardOwner(pause: (() => () => void) | undefined) {
 }
 
 async function askUser(request: PermissionRequest): Promise<PermissionAnswer> {
-    if (!process.stdin.isTTY) return "deny"; // nobody can answer
+    if (activity.silent || !process.stdin.isTTY) {
+        console.error(`Not allowed: ${request.title}. Allow it with --allow ${JSON.stringify(request.key)}`);
+        return "deny"; // nobody can answer
+    }
 
     const resumeActivity = activity.pause();
     const resumeKeyboard = pauseKeyboard?.();
