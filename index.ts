@@ -18,7 +18,7 @@ program
   .description("A terminal coding agent. Run it in the project you want to work on.")
   .version("0.1.0");
 
-program
+const start = program
   .command("wakeup", { isDefault: true })
   .description("Start AdiClaw in this folder")
   .option("-c, --continue", "carry on the last conversation in this folder")
@@ -45,5 +45,12 @@ program
     await runSetup();
     process.exit(0);
   });
+
+// These options belong to the default command, whose help is otherwise easy to miss
+program.addHelpText("after", () => {
+  const help = start.createHelp();
+  const rows = help.visibleOptions(start).map((o) => `  ${help.optionTerm(o).padEnd(24)}${help.optionDescription(o)}`);
+  return `\nWhen starting:\n${rows.join("\n")}`;
+});
 
 await program.parseAsync(process.argv);

@@ -2,7 +2,7 @@ import chalk from "chalk";
 import figlet from "figlet";
 import { aiSession } from "../ai/session";
 import { sessionTracker } from "../ai/session/session-tracker";
-import { setSettings, settings } from "../config/settings";
+import { saveSettingsFile, setSettings, settings } from "../config/settings";
 import { initMCP } from "../mcp";
 import { memory } from "../memory";
 import { getSession } from "../modes/session";
@@ -22,6 +22,10 @@ export async function runWakeUp({ resume }: { resume?: string | true } = {}) {
     const { runSetup } = await import("../commands/setup");
     await runSetup();
     setSettings(); // read what was saved
+    if (!settings().configured) {
+      saveSettingsFile({}); // setup was cancelled: do not ask on every start
+      setSettings();
+    }
   }
   const config = settings();
   aiSession.set({
