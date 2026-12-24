@@ -1,80 +1,93 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { getAITools, mcpRegistry, youtubeMCPProvider } from "../../mcp";
-import { githubProviderConfig } from "../../mcp/providers/github";
-import type { MCPProvider } from "../../mcp/types";
-import { formatArgs, guardTools, needsPermission, PermissionGate, type PermissionAnswer } from "./permissions";
-
-const github: MCPProvider = {
-    name: "github",
-    getTools: () =>
-        ["get_issue", "merge_pull_request", "push_files", "brand-new-tool"].map((name) => ({
-            name,
-            description: name,
-            schema: {},
-            readOnly: githubProviderConfig.readOnlyTools!.includes(name),
-            execute: async () => "ran",
-        })),
-};
-mcpRegistry.register(github);
-mcpRegistry.register(youtubeMCPProvider);
-afterAll(() => mcpRegistry.register({ name: "github", getTools: () => [] }));
+import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createWriteTools } from "./agent-tools";
+import { formatArgs, guardTools, PermissionGate, type PermissionAnswer, type PermissionRequest } from "./permissions";
+import { ToolExecutor } from "./tool-executor";
 
 function gateAnswering(...answers: PermissionAnswer[]) {
-    const asked: string[] = [];
-    const gate = new PermissionGate(async (name) => {
-        asked.push(name);
+    const asked: PermissionRequest[] = [];
+    const gate = new PermissionGate(async (request) => {
+        asked.push(request);
         return answers.shift() ?? "deny";
     });
     return { gate, asked };
 }
 
-describe("tool permissions", () => {
-    test("Ask mode is not given tools that can change something", () => {
-        const names = Object.keys(getAITools({ readOnly: true }));
-        expect(names).toContain("get_issue");
-        expect(names).toContain("youtube_channel");
-        expect(names).not.toContain("merge_pull_request");
-        expect(names).not.toContain("push_files");
-        expect(names).not.toContain("brand_new_tool");
+function writeTools(gate: PermissionGate) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "adiclaw-"));
+    fs.writeFileSync(path.join(root, "a.txt"), "one two");
+    const { tools, policies } = createWriteTools(new ToolExecutor(root));
+    return { tools: guardTools(tools, policies, gate), read: () => fs.readFileSync(path.join(root, "a.txt"), "utf8"), root };
+}
+
+const call = (tool: any, args: any, abortSignal?: AbortSignal) => tool.execute(args, { abortSignal });
+
+describe("permission gate", () => {
+    test("shows the diff first and writes nothing when refused", async () => {
+        const { gate, asked } = gateAnswering("deny", "once");
+        const { tools, read } = writeTools(gate);
+        const edit = { path: "a.txt", old_string: "one", new_string: "1" };
+
+        expect(await call(tools.edit_file, edit)).toContain("denied");
+        expect(asked[0]!.title).toBe("Edit a.txt");
+        expect(asked[0]!.detail).toContain("+1 two");
+        expect(read()).toBe("one two");
+
+        await call(tools.edit_file, { ...edit });
+        expect(read()).toBe("1 two");
     });
 
-    test("anything not known to be safe asks", () => {
-        for (const name of ["merge_pull_request", "brand_new_tool", "run_tests", "unheard_of"]) {
-            expect(needsPermission(name)).toBe(true);
-        }
-        for (const name of ["read_file", "modify_file", "get_issue"]) {
-            expect(needsPermission(name)).toBe(false);
-        }
+    test("runs changes in the order they were called, each on the result of the last", async () => {
+        const { gate } = gateAnswering("once", "once", "once");
+        const { tools, read } = writeTools(gate);
+        const [, , shell] = await Promise.all([
+            call(tools.edit_file, { path: "a.txt", old_string: "one", new_string: "1" }),
+            call(tools.edit_file, { path: "a.txt", old_string: "1 two", new_string: "1 2" }),
+            call(tools.execute_shell, { command: "cat a.txt" }),
+        ]);
+        expect(read()).toBe("1 2");
+        expect(shell).toBe("exit code 0\n1 2");
     });
 
-    test("a denied tool does not run", async () => {
-        const { gate } = gateAnswering("deny", "once");
-        let runs = 0;
-        const tools = guardTools({ push_files: { execute: async () => `ran ${++runs}` } as any }, gate);
-        expect(await tools.push_files.execute({}, {})).toContain("Permission denied");
-        expect(runs).toBe(0);
-        expect(await tools.push_files.execute({}, {})).toBe("ran 1");
+    test("'always' for edits does not cover commands or deletions", async () => {
+        const { gate, asked } = gateAnswering("always", "deny", "deny");
+        const { tools } = writeTools(gate);
+        await call(tools.write_file, { path: "a.txt", content: "x" });
+        await call(tools.write_file, { path: "b.txt", content: "y" });
+        await call(tools.execute_shell, { command: "rm a.txt" });
+        await call(tools.delete_file, { path: "a.txt" });
+        expect(asked.map((r) => r.title)).toEqual(["Edit a.txt", "Run command", "Delete a.txt"]);
     });
 
-    test("'always' covers that tool only", async () => {
-        const { gate, asked } = gateAnswering("always", "deny");
-        expect(await gate.check("push_files", {})).toBe(true);
-        expect(await gate.check("push_files", {})).toBe(true);
-        expect(await gate.check("merge_pull_request", {})).toBe(false);
-        expect(asked).toEqual(["push_files", "merge_pull_request"]);
+    test("a bad edit fails without asking", async () => {
+        const { gate, asked } = gateAnswering();
+        const { tools } = writeTools(gate);
+        await expect(call(tools.edit_file, { path: "a.txt", old_string: "zzz", new_string: "" })).rejects.toThrow("not found");
+        expect(asked).toEqual([]);
     });
 
-    test("parallel calls are asked about one at a time", async () => {
-        let open = 0;
-        let most = 0;
+    test("queued calls are dropped after an interruption", async () => {
+        const controller = new AbortController();
         const gate = new PermissionGate(async () => {
-            most = Math.max(most, ++open);
-            await Bun.sleep(5);
-            open--;
+            controller.abort();
             return "once";
         });
-        await Promise.all(["a", "b", "c"].map((name) => gate.check(name, {})));
-        expect(most).toBe(1);
+        const { tools, read } = writeTools(gate);
+        const results = await Promise.allSettled(
+            ["x", "y"].map((content) => call(tools.write_file, { path: "a.txt", content }, controller.signal)),
+        );
+        expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+        expect(read()).toBe("one two");
+    });
+
+    test("a tool without a policy asks, even with an inherited name", async () => {
+        const { gate, asked } = gateAnswering();
+        const tools: any = guardTools({ merge_pull_request: { execute: async () => "ran" }, toString: { execute: async () => "ran" } }, {}, gate);
+        expect(await call(tools.merge_pull_request, {})).toContain("denied");
+        expect(await call(tools.toString, {})).toContain("denied");
+        expect(asked.length).toBe(2);
     });
 
     test("arguments cannot send control codes to the terminal", () => {

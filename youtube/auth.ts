@@ -1,4 +1,4 @@
-import { google } from "googleapis";
+import { loadGoogle } from "./google";
 import type { OAuth2Client } from "google-auth-library";
 import fs from "node:fs";
 import path from "node:path";
@@ -114,7 +114,7 @@ function loadClientCredentials(): GoogleCredentials {
 function createOAuthClient(redirectUri: string): OAuth2Client {
   const credentials = loadClientCredentials();
 
-  return new google.auth.OAuth2(
+  return new (loadGoogle().auth.OAuth2)(
     credentials.client_id,
     credentials.client_secret,
     redirectUri,
@@ -433,7 +433,7 @@ export async function getYouTubeAuth(): Promise<OAuth2Client> {
   const storedToken = loadStoredToken();
 
   if (storedToken?.refresh_token) {
-    const oauth2Client = new google.auth.OAuth2(
+    const oauth2Client = new (loadGoogle().auth.OAuth2)(
       credentials.client_id,
       credentials.client_secret,
     );
@@ -525,7 +525,7 @@ export async function revokeYouTubeAuth(): Promise<void> {
 
   const credentials = loadClientCredentials();
 
-  const oauth2Client = new google.auth.OAuth2(
+  const oauth2Client = new (loadGoogle().auth.OAuth2)(
     credentials.client_id,
     credentials.client_secret,
   );

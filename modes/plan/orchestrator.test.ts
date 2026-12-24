@@ -1,55 +1,36 @@
-import { afterAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import * as clack from "@clack/prompts";
-import * as planner from "./planner.ts";
-import * as selection from "./selection.ts";
-import { ActionTracker } from "../agent/action-tracker.ts";
-import { runApprovalFlow } from "../agent/approval.ts";
-import { TaskTracker } from "../agent/task-tracker.ts";
+import { describe, expect, test } from "bun:test";
+import { Session } from "../session.ts";
 import { runPlanMode } from "./orchestrator.ts";
 
-const real = { clack: { ...clack }, planner: { ...planner }, selection: { ...selection } };
-const CANCEL = Symbol("cancel");
-let answers: unknown[] = [];
-const answer = async () => answers.shift();
+const steps = ["one", "two", "three"].map((title) => ({ id: title, title, description: title }));
+const cancelled = Symbol.for("clack:cancel"); // any non-boolean stands for a cancelled prompt
 
-const step = { id: "step-1", title: "Step", description: "Do it" };
-mock.module("@clack/prompts", () => ({
-    ...real.clack,
-    confirm: answer,
-    select: answer,
-    isCancel: (value: unknown) => value === CANCEL,
-}));
-mock.module("./planner.ts", () => ({ generatePlan: async () => ({ goal: "goal", steps: [step] }) }));
-mock.module("./selection.ts", () => ({ printPlan() { }, selectSteps: async () => [step] }));
-
-afterAll(() => {
-    mock.module("@clack/prompts", () => real.clack);
-    mock.module("./planner.ts", () => real.planner);
-    mock.module("./selection.ts", () => real.selection);
-    mock.restore();
-});
-beforeEach(() => { answers = []; });
+function plan(answer: unknown, failAt?: string) {
+    const sent: string[] = [];
+    const session = Object.assign(Object.create(Session.prototype) as Session, {
+        send: async (input: string) => {
+            sent.push(input);
+            const error = failAt && input.includes(`Step: ${failAt}`) ? new Error("x") : undefined;
+            return { messages: [], text: "", steps: 1, interrupted: false, error };
+        },
+    });
+    const done = runPlanMode("goal", {
+        generatePlan: async () => ({ goal: "goal", steps }),
+        selectSteps: async () => steps,
+        confirm: async () => answer as boolean,
+        session: () => session,
+    });
+    return done.then(() => sent);
+}
 
 describe("plan mode", () => {
-    test.each([["No", false], ["cancel", CANCEL]])("answering %s runs nothing", async (_label, reply) => {
-        const started = spyOn(TaskTracker.prototype, "setTasks").mockImplementation(() => {
-            throw new Error("the plan was started");
-        });
-        answers = [reply];
-        await runPlanMode("goal");
-        expect(started).not.toHaveBeenCalled();
-        started.mockRestore();
+    test("only Yes starts the plan", async () => {
+        expect(await plan(false)).toEqual([]);
+        expect(await plan(cancelled)).toEqual([]);
+        expect((await plan(true)).length).toBe(3);
     });
-});
 
-describe("approval review", () => {
-    test("cancelling part-way ends the review and applies nothing", async () => {
-        const tracker = new ActionTracker();
-        for (const command of ["one", "two"]) {
-            tracker.log({ type: "tool_execute", path: "shell", details: { command }, status: "pending" });
-        }
-        answers = ["select", "accept", CANCEL];
-        expect(await runApprovalFlow(tracker)).toBe(false);
-        expect(tracker.getActions().map((a) => a.status)).toEqual(["rejected", "rejected"]);
+    test("stops at a step that fails", async () => {
+        expect((await plan(true, "two")).length).toBe(2);
     });
 });

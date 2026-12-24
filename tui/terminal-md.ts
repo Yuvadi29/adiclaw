@@ -1,10 +1,11 @@
-import { marked } from "marked";
-import { markedTerminal } from "marked-terminal";
+import { Marked } from "marked";
 
-let ready = false;
+let marked: Marked | undefined;
 
-function ensureMarked(): void {
-    if (ready) return;
+/** Load the renderer. Its syntax highlighter is slow to import, so not at startup. */
+export function ensureMarked(): Marked {
+    if (marked) return marked;
+    const { markedTerminal } = require("marked-terminal") as typeof import("marked-terminal");
     const w = Math.max(40, Math.min(process.stdout.columns || 80, 120));
     const terminalExtension = markedTerminal({
         width: w,
@@ -27,11 +28,10 @@ function ensureMarked(): void {
     };
 
     // @ts-ignore
-    marked.use(terminalExtension);
-    ready = true;
+    marked = new Marked(terminalExtension);
+    return marked;
 }
 
 export function renderTerminalMarkdown(source: string): string {
-    ensureMarked();
-    return marked.parse(source.trimEnd(), { async: false }) as string;
+    return ensureMarked().parse(source.trimEnd(), { async: false }) as string;
 }

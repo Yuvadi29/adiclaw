@@ -16,6 +16,10 @@ export class MCPRegistry {
         return [...this.providers.values()];
     }
 
+    getProvider(name: string) {
+        return this.providers.get(name);
+    }
+
     getTools(): MCPTool[] {
         return this.getProviders().flatMap(provider => provider.getTools());
     }

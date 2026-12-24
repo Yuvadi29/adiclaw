@@ -1,0 +1,295 @@
+import { stepCountIs, streamText, tool, ToolLoopAgent } from "ai";
+import chalk from "chalk";
+import { z } from "zod";
+import { getAgentModel } from "../ai/ai.config";
+import { aiSession } from "../ai/session";
+import { sessionTracker } from "../ai/session/session-tracker";
+import { buildSystemPrompt, loadProjectContext, type ProjectContext } from "../context/prompt-builder";
+import { retrieveMemoryContext } from "../context/retrivers/engine";
+import { buildFileContents } from "../input/build-file-contents";
+import { extractFileMentions } from "../input/file-mentions";
+import { configuredIntegrations, loadIntegration } from "../mcp";
+import { activity } from "../tui/activity";
+import { listenForInterrupt } from "../tui/interrupt";
+import { MarkdownStream } from "../tui/stream-markdown";
+import { renderTerminalMarkdown } from "../tui/terminal-md";
+import { stripControl } from "../tui/text";
+import { createReadTools, createWriteTools, type ToolSet } from "./agent/agent-tools";
+import { guardTools, PermissionGate, setKeyboardOwner } from "./agent/permissions";
+import { ToolExecutor } from "./agent/tool-executor";
+import { createWebTools } from "./agent/web-tools";
+import { describeError, messageText, runTurn, type TurnResult } from "./run-turn";
+
+export type SessionMode = "agent" | "ask";
+
+const MAX_STEPS = 50;
+
+/** `read_file src/a.ts`: the tool and the one argument that identifies the call. */
+export function describeCall(toolName: string, input: any): string {
+    const value = ["path", "command", "pattern", "query", "url", "notePath", "name"]
+        .map((key) => input?.[key])
+        .find((v) => typeof v === "string");
+    const line = value ? stripControl(value).replace(/\s+/g, " ") : "";
+    return line ? `${toolName} ${line.length > 100 ? `${line.slice(0, 99)}…` : line}` : toolName;
+}
+
+/** One line on what a call returned. */
+function describeOutput(toolName: string, output: unknown): string {
+    const text = stripControl(typeof output === "string" ? output : (JSON.stringify(output) ?? ""));
+    const lines = text.trimEnd().split("\n");
+    if (toolName === "execute_shell") {
+        const last = lines.slice(1).slice(-3).map((l) => l.slice(0, 160)).join("\n    ");
+        return `${lines[0]}${last ? `\n    ${last}` : ""}`;
+    }
+    return lines.length > 1 ? `${lines.length} lines` : lines[0]!.slice(0, 160);
+}
+
+function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("still connecting")), ms);
+    });
+    return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** One conversation with the model, shared by every mode of the REPL. */
+export class Session {
+    mode: SessionMode = "agent";
+    private messages: any[] = [];
+    private project: Promise<ProjectContext>;
+    private readonly executor: ToolExecutor;
+    private readonly gate = new PermissionGate();
+    private readonly activeIntegrations = new Set<string>();
+    private readonly knownMemories = new Set<string>();
+
+    constructor(private readonly root: string = process.cwd()) {
+        this.executor = new ToolExecutor(root);
+        this.project = loadProjectContext(root);
+    }
+
+    get isEmpty() {
+        return this.messages.length === 0;
+    }
+
+    /** Forget the conversation and the permissions given in it. */
+    reset() {
+        this.messages = [];
+        this.gate.reset();
+        this.activeIntegrations.clear();
+        this.knownMemories.clear();
+        this.project = loadProjectContext(this.root);
+    }
+
+    undo() {
+        return this.executor.undo();
+    }
+
+    toMarkdown(): string {
+        return this.messages
+            .filter((m) => m.role === "user" || m.role === "assistant")
+            .map((m) => ({ role: m.role === "user" ? "You" : "AdiClaw", text: messageText(m) }))
+            .filter((m) => m.text)
+            .map((m) => `## ${m.role}\n\n${m.text}\n`)
+            .join("\n");
+    }
+
+    /**
+     * Load the model and let it read the system prompt and tools before the
+     * first message. Local models only: a cloud call would cost money.
+     */
+    async prewarm(): Promise<void> {
+        if (aiSession.get().provider !== "ollama") return;
+        const { system, tools, activeTools } = await this.setup(this.mode);
+        const result = streamText({
+            model: getAgentModel(this.mode),
+            system,
+            tools,
+            activeTools: activeTools(),
+            prompt: "hi",
+            maxOutputTokens: 1,
+            maxRetries: 0,
+            onError: () => { }, // the first real message will report it
+        });
+        await result.consumeStream();
+    }
+
+    async send(input: string, mode: SessionMode = this.mode): Promise<TurnResult> {
+        const controller = new AbortController();
+        const keyboard = listenForInterrupt(() => {
+            controller.abort();
+            activity.update("Stopping");
+        });
+        setKeyboardOwner(() => keyboard.pause());
+        activity.start("Thinking");
+        sessionTracker.startTurn();
+        this.executor.beginTurn();
+
+        const markdown = new MarkdownStream((block) => activity.print(`\n${renderTerminalMarkdown(block).trimEnd()}`));
+        try {
+            const prepared = await this.prepareInput(input);
+            const { system, tools, activeTools } = await this.setup(mode, input);
+            const agent = new ToolLoopAgent({
+                model: getAgentModel(mode),
+                stopWhen: stepCountIs(MAX_STEPS),
+                instructions: system,
+                tools,
+                prepareStep: () => ({ activeTools: activeTools() }),
+            });
+
+            const turn = await runTurn({
+                agent,
+                history: this.messages,
+                input: prepared,
+                signal: controller.signal,
+                onPart: (part) => this.render(part, markdown),
+            });
+            this.messages = turn.messages;
+            markdown.flush();
+
+            if (turn.interrupted) activity.print(chalk.yellow("\n■ Interrupted. Tell me what to do differently."));
+            else if (turn.error) activity.print(chalk.red(`\n✖ ${stripControl(describeError(turn.error))}`));
+            else if (turn.steps >= MAX_STEPS) activity.print(chalk.yellow(`\n■ Stopped after ${MAX_STEPS} steps. Say "continue" to go on.`));
+            return turn;
+        } finally {
+            keyboard.stop();
+            setKeyboardOwner(undefined);
+            activity.stop();
+            sessionTracker.endTurn();
+            process.stdout.write("\n");
+        }
+    }
+
+    /** Show a stream part as it arrives. */
+    private render(part: any, markdown: MarkdownStream) {
+        switch (part.type) {
+            case "start-step":
+                activity.update("Thinking");
+                break;
+            case "reasoning-delta":
+                activity.appendTail(part.text);
+                break;
+            case "text-delta":
+                markdown.push(part.text);
+                activity.setTail(markdown.pending);
+                break;
+            case "tool-input-start":
+                activity.update(`Preparing ${part.toolName}`);
+                break;
+            case "tool-call":
+                markdown.flush();
+                activity.update(describeCall(part.toolName, part.input));
+                break;
+            case "tool-result":
+            case "tool-error": {
+                if (part.toolName === "manage_tasks") break; // prints its own list
+                const failed = part.type === "tool-error";
+                const outcome = failed ? describeError(part.error) : describeOutput(part.toolName, part.output);
+                sessionTracker.incrementToolCalls();
+                sessionTracker.recordToolExecution(part.toolName, 0, !failed);
+                activity.print(
+                    `${failed ? chalk.red("●") : chalk.green("●")} ${describeCall(part.toolName, part.input)}\n` +
+                    (failed ? chalk.red : chalk.dim)(`  ⎿ ${stripControl(outcome)}`),
+                );
+                break;
+            }
+            case "finish-step":
+                sessionTracker.addTokens(part.usage?.inputTokens ?? 0, part.usage?.outputTokens ?? 0);
+                break;
+        }
+    }
+
+    /** Add mentioned files and newly relevant memories to a message. */
+    private async prepareInput(input: string): Promise<string> {
+        const parts = [input];
+        const files = await buildFileContents(extractFileMentions(input), this.root);
+        if (files) parts.push(files.trim());
+
+        const memories = (retrieveMemoryContext(input)?.content ?? []).filter((m) => !this.knownMemories.has(m));
+        if (memories.length > 0) {
+            for (const memory of memories) this.knownMemories.add(memory);
+            parts.push(`<user_memory>\n${memories.map((m) => `- ${m}`).join("\n")}\n</user_memory>`);
+        }
+        return parts.join("\n\n");
+    }
+
+    /** Prompt and tools for a mode. Integrations stay out of the request until they are needed. */
+    private async setup(mode: SessionMode, input = "") {
+        const readOnly = mode === "ask";
+        const sets: ToolSet[] = [createReadTools(this.executor)];
+        if (!readOnly) sets.push(createWriteTools(this.executor));
+        const policies = Object.assign({}, ...sets.map((s) => s.policies));
+        const own: Record<string, any> = Object.assign({}, ...sets.map((s) => s.tools));
+
+        if (process.env.FIRECRAWL_API_KEY) {
+            for (const [name, webTool] of Object.entries(createWebTools())) {
+                own[name] = webTool;
+                policies[name] = "auto";
+            }
+        }
+        if (!readOnly) {
+            own.manage_tasks = this.tasksTool();
+            policies.manage_tasks = "auto";
+        }
+
+        const integrations = configuredIntegrations();
+        const loaded = new Map<string, string[]>();
+        const tools: Record<string, any> = {};
+        const load = async (name: string) => {
+            const added = await loadIntegration(name, { readOnly });
+            const names = Object.keys(added).filter((n) => !Object.hasOwn(own, n));
+            const mcpPolicies = readOnly ? added : await loadIntegration(name, { readOnly: true });
+            const auto = Object.fromEntries(Object.keys(mcpPolicies).map((n) => [n, "auto" as const]));
+            Object.assign(tools, guardTools(Object.fromEntries(names.map((n) => [n, added[n]])), auto, this.gate));
+            loaded.set(name, names);
+            this.activeIntegrations.add(name);
+            return names;
+        };
+
+        own.use_integration = tool({
+            description: "Load the tools of an integration so you can call them in the next step.",
+            inputSchema: z.object({ name: z.string().describe(integrations.join(" or ")) }),
+            execute: async ({ name }) => `Loaded: ${(await load(name)).join(", ")}`,
+        });
+        policies.use_integration = "auto";
+        Object.assign(tools, guardTools(own, policies, this.gate));
+
+        // Skip the extra step when the message already names an integration
+        for (const name of integrations) {
+            if (this.activeIntegrations.has(name) || new RegExp(`\\b${name}\\b`, "i").test(input)) {
+                await withTimeout(load(name), 10_000).catch((error) =>
+                    activity.print(chalk.yellow(`${name} is unavailable: ${stripControl(describeError(error))}`)),
+                );
+            }
+        }
+
+        return {
+            system: buildSystemPrompt(await this.project, { readOnly, integrations }),
+            tools,
+            activeTools: () => [...Object.keys(own), ...[...loaded.values()].flat()],
+        };
+    }
+
+    private tasksTool() {
+        const icons = { pending: chalk.dim("☐"), running: chalk.yellow("▶"), completed: chalk.green("☑"), failed: chalk.red("☒") };
+        return tool({
+            description: "Show the user your task list. Send the whole list each time.",
+            inputSchema: z.object({
+                tasks: z.array(z.object({
+                    title: z.string(),
+                    status: z.enum(["pending", "running", "completed", "failed"]),
+                })),
+            }),
+            execute: async ({ tasks }) => {
+                activity.print(tasks.map((t) => `  ${icons[t.status]} ${stripControl(t.title)}`).join("\n"));
+                return "Shown.";
+            },
+        });
+    }
+}
+
+let current: Session | undefined;
+
+/** The REPL's session, created on first use so that it starts in the right folder. */
+export function getSession(): Session {
+    return (current ??= new Session());
+}

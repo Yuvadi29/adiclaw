@@ -10,8 +10,9 @@ import { loadHistory, appendHistory } from "./history";
 import { workspace } from "../workspace";
 import { activity } from "./activity";
 import { describeError } from "../modes/run-turn";
+import { getSession } from "../modes/session";
+import { ensureMarked } from "./terminal-md";
 import path from "path";
-import { runAskMode } from "../modes/ask/orchestrator";
 import { aiSession } from "../ai/session";
 import { sessionTracker } from "../ai/session/session-tracker";
 
@@ -20,7 +21,7 @@ function getSessionRibbon(): string {
     const model = sess.model ? sess.model.split("/").pop() : "default";
     const ticker = sessionTracker.getTickerSummary();
     
-    return `${chalk.dim("╭─")} ${chalk.hex("#818CF8").bold("🐾 AdiClaw")} ${chalk.dim("│")} ${chalk.cyan(`🤖 ${model}`)} ${chalk.dim("│")} ${chalk.yellowBright(ticker)}`;
+    return `${chalk.dim("╭─")} ${chalk.hex("#818CF8").bold("🐾 AdiClaw")} ${chalk.dim("│")} ${chalk.cyan(`🤖 ${model}`)} ${chalk.dim("│")} ${getSession().mode === "ask" ? chalk.yellow("ask") : chalk.green("agent")} ${chalk.dim("│")} ${chalk.yellowBright(ticker)}`;
 }
 
 const PROMPT = `${chalk.dim("╰─")} ${chalk.hex("#A5B4FC").bold("adiclaw")} ${chalk.dim("> ")}`;
@@ -33,7 +34,7 @@ function completer(line: string) {
 
 export async function runREPL() {
     console.log(
-        chalk.dim("  Type /help to see available commands, or start chatting.\n")
+        chalk.dim("  Ask a question or describe a task. / for commands, @ for files, Esc to interrupt.\n")
     );
 
     let prefilledInput = "";
@@ -52,6 +53,16 @@ export async function runREPL() {
             output: process.stdout,
             history: globalHistory,
             completer: completer,
+        });
+
+        // Ctrl+C clears the line, or quits when it is empty
+        rl.on("SIGINT", () => {
+            if (rl.line) rl.write(null, { ctrl: true, name: "u" });
+            else void context.exit();
+        });
+        let answered = false;
+        rl.on("close", () => {
+            if (!answered) shutdown("completed", 0); // Ctrl+D
         });
 
         if (prefilledInput) {
@@ -104,7 +115,10 @@ export async function runREPL() {
         process.stdin.on("keypress", onKeypress);
 
         // Wait for user to press Enter or for our interceptor to force a newline
-        const answer = await rl.question(PROMPT);
+        const question = rl.question(PROMPT);
+        setTimeout(ensureMarked, 50); // load the renderer while the user types
+        const answer = await question;
+        answered = true;
         
         process.stdin.removeListener("keypress", onKeypress);
         
@@ -183,7 +197,7 @@ export async function runREPL() {
 
             if (!handled) {
                 // Not a slash command — treat as a natural-language prompt
-                await runAskMode(input);
+                await getSession().send(input);
             }
         } catch (error) {
             activity.stop();

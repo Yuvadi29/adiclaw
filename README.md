@@ -1,6 +1,6 @@
 # 🐾 AdiClaw
 
-> **An autonomous, sandboxed AI CLI coding assistant & high-performance inference engine built with Bun, TypeScript, Vercel AI SDK, Ollama, OpenRouter, and Firecrawl.**
+> **A terminal coding agent for local and cloud models, built with Bun, TypeScript and the Vercel AI SDK.**
 
 ## 🎥 Demo
 
@@ -10,91 +10,42 @@
 
 ## 🌟 Overview
 
-**AdiClaw** is a modern terminal-native AI coding assistant designed for safety, control, and blazing-fast inference. Unlike traditional AI tools that modify your codebase blindly, AdiClaw operates on a **Staging + Approval Architecture**:
+**AdiClaw** is a terminal coding agent. You describe a task, and it reads the code, edits files, runs commands, checks the result and carries on until the work is done:
 
-1. **In-Memory Overlay Staging:** All file creations, modifications, deletions, and shell commands are staged in memory first.
-2. **Interactive Diff Review:** Unified git diffs are rendered directly in your terminal for each proposed change.
-3. **Human-in-the-Loop Control:** Approve all changes at once, review step-by-step, or cancel with zero risk to your filesystem.
-4. **Dedicated Inference Engine:** Sits between the CLI modes and model runtimes, applying TTFT pre-warming, invariant prompt prefix caching, turn delta compression, and Apple Silicon Metal acceleration.
+1. **You approve changes as they happen.** Each edit is shown as a diff and each command in full before anything is written or run. Allow it once, for the session, or refuse it.
+2. **It sees real results.** Commands run immediately and their output goes back to the model, so it can fix what failed.
+3. **You can stop or go back.** Esc interrupts, and `/undo` restores the files from the last turn that changed any.
+4. **One conversation.** Agent, Ask and Plan share the same history.
 
 ---
 
 ## ✨ Key Features
 
-- **🚀 Dedicated Inference Engine:** Minimizes latency (TTFT) and maximizes throughput (TPS) with local Ollama runtimes and cloud providers via Vercel AI SDK middleware.
-- **⚡ Apple Silicon Metal Acceleration:** Automatically tunes thread pinning to performance cores, Metal GPU offloading, and right-sized KV caching.
-- **🤖 Sandboxed Agent Mode:** Autonomous tool loop (up to 40 steps) to read, search, plan, and stage codebase modifications safely.
-- **🧭 Structured Plan Mode:** Researches your codebase and web resources to generate structured 1-15 step execution plans with complexity estimation (`low`, `medium`, `high`). Select and execute specific steps interactively.
-- **❓ Ask Mode:** Read-only Q&A mode with native local filesystem inspection (`read_file`, `list_files`, `analyze_codebase`) and external web research. Export answers directly into markdown files (`.md`).
-- **🔌 Model Context Protocol (MCP):** Native MCP support including Coding Adda YouTube analytics/dashboard and GitHub repository interaction.
-- **🌐 Web Scraping & Search:** Powered by **Firecrawl API** (`web_search`, `web_crawl`, `fetch_url`) to scrape live documentation and search the web.
-- **🎨 Terminal UI (TUI):** Built with `@clack/prompts`, `chalk`, `figlet`, and `marked-terminal` for interactive menus, file autocomplete (`@`), command dropdowns (`/`), and syntax-highlighted Markdown/Diff outputs.
-- **⚡ Powered by Bun:** Ultra-fast startup and native TypeScript runtime.
-
----
-
-## 🆕 Recent Updates
-
-- **AdiClaw Inference Engine:** Built-in inference optimization layer featuring prefix caching, turn delta compression, and real-time TTFT/TPS telemetry.
-- **Apple Silicon Hardware Tuning:** Transparent GPU offloading and performance core thread optimization on macOS.
-- **Inference Diagnostics (`/inference`):** Real-time telemetry inspects TTFT, throughput, prefix cache hit rate, and provides on-demand model weight pre-warming (`/inference warmup`).
-- **End-to-End Tool Execution in Ask Mode:** Native local tool execution to immediately analyze codebase structure without unnecessary prompts for external repositories.
-- **GitHub & YouTube MCP Integrations:** Seamless connection and interaction with GitHub repositories and Coding Adda YouTube channel metrics.
-- **Task Tracker & Obsidian Knowledge Base:** Built-in task tracking and knowledge base support using Obsidian notes.
-- **Interactive Slash Commands:** Fast terminal command routing (`/help`, `/model`, `/inference`, `/agent`, `/ask`, `/plan`, `/youtube`, `/status`, `/clear`, `/exit`).
-- **Continuous Workspace Indexing:** High-speed scanning and caching of codebase files for instant search and tool retrieval.
+- **Agent mode:** reads, searches, edits and runs commands, with your approval.
+- **Ask mode:** the same agent with every tool that can change something removed.
+- **Plan mode:** researches first, then lets you pick which steps to run.
+- **Streaming:** answers are rendered as they arrive.
+- **Project instructions:** `CLAUDE.md` (or `AGENTS.md`) is loaded automatically.
+- **Integrations:** GitHub (MCP), YouTube analytics, Obsidian and Firecrawl. GitHub and YouTube tools are sent to the model only when needed, which keeps requests small.
+- **Local or cloud models:** Ollama or OpenRouter.
+- **Protected files:** `.env*`, `client_secret*.json` and git internals are blocked from the file tools. A shell command you approve can still read them.
 
 ---
 
 ## 🔄 Core Architecture & Workflow
 
 ```
-                        User Goal / Request
-                                 │
-                                 ▼
-                     ┌───────────────────────┐
-                     │   CLI Sub-Mode Router │
-                     │  (Agent | Plan | Ask) │
-                     └───────────┬───────────┘
-                                 │
-                                 ▼
-                     ┌───────────────────────┐
-                     │ AdiClaw Inference     │
-                     │ Engine & Optimizer    │
-                     │ - TTFT Pre-Warming    │
-                     │ - Prefix Caching      │
-                     │ - Turn Delta Compress │
-                     │ - Metal GPU Offload   │
-                     └───────────┬───────────┘
-                                 │
-         ┌───────────────────────┼───────────────────────┐
-         ▼                       ▼                       ▼
- ┌───────────────┐       ┌───────────────┐       ┌───────────────┐
- │ Local Ollama  │       │  llama.cpp    │       │  OpenRouter   │
- │ (Metal / GPU) │       │ (Local GGUF)  │       │ (Cloud API)   │
- └───────┬───────┘       └───────┬───────┘       └───────┬───────┘
-         │                       │                       │
-         └───────────────────────┼───────────────────────┘
-                                 ▼
-                    ┌─────────────────────────┐
-                    │ ToolExecutor (Staging)  │
-                    │ - In-Memory Overlay     │
-                    │ - Append-Only Tracker   │
-                    └────────────┬────────────┘
-                                 │
-                                 ▼
-                    ┌─────────────────────────┐
-                    │   Interactive Review    │
-                    │  (@clack/prompts + Diff)│
-                    └────────────┬────────────┘
-                                 │
-                        [ Approved / Rejected ]
-                                 │
-                                 ▼
-                    ┌─────────────────────────┐
-                    │ Apply Changes to Disk   │
-                    └─────────────────────────┘
+your message ─► Session (one shared history)
+                  │
+                  ▼
+              model ◄────────────────────────┐
+                  │ streams text and tool calls
+                  ▼                          │
+        read-only tool ──► runs at once ─────┤
+        edit or command ─► you approve ─► runs ─► output
 ```
+
+The system prompt and tool list stay the same between turns, so the model can reuse the work it did on them. Old tool results are shortened only when the conversation outgrows the context window.
 
 ---
 
@@ -104,55 +55,32 @@
 
 | Command | Description |
 |---|---|
-| `/agent [goal]` | Launch autonomous agent mode with in-memory staging & diff reviews |
-| `/plan [goal]` | Deconstruct goals into structured multi-step plans with selective execution |
-| `/ask [query]` | Read-only codebase and external research with local tool execution |
-| `/inference` | View inference telemetry (TTFT, TPS, cache hit rate) or pre-warm models |
-| `/model` | Switch model or runtime provider interactively (Ollama / OpenRouter) |
-| `/youtube` | Launch Coding Adda YouTube dashboard and analytics |
-| `/status` | View session metrics, active provider, token costs, and cache savings |
+| `/agent [task]` | Do a task, or switch to Agent mode |
+| `/ask [question]` | Ask one read-only question, or switch to Ask mode |
+| `/plan [goal]` | Draft a plan, pick steps and run them |
+| `/undo` | Restore the files from the agent's last edits |
+| `/save [name.md]` | Save the conversation as Markdown |
+| `/think [on\|off]` | Reasoning for local thinking models. Off is faster |
+| `/model [name]` | Switch model |
+| `/inference` | Timing and cache figures; `/inference warmup` loads the model |
+| `/youtube` | Coding Adda YouTube dashboard |
+| `/status` | Session statistics |
 | `/help` | Display command reference and keybindings |
-| `/clear` | Clear the terminal screen |
+| `/clear` | Start a new conversation |
 | `/exit` | Gracefully shut down AdiClaw |
 
-### 🤖 1. Agent Mode
-Execute complex development tasks across your workspace. The agent reads, searches, and modifies files, staging all changes in an append-only tracker.
-- **Tools Available:** `read_file`, `create_file`, `modify_file`, `delete_file`, `create_folder`, `list_files`, `search_files`, `analyze_codebase`, `execute_shell`, `list_skills`, `read_skill`, `web_search`, `web_crawl`, `fetch_url`.
-- **Safety:** All mutations are held in memory until you explicitly approve the generated diffs.
-
-### 🧭 2. Plan Mode
-Deconstruct complex goals into actionable implementation steps before writing any code:
-1. **Research Phase:** Analyzes codebase and web resources.
-2. **Plan Generation:** Produces a structured JSON plan with step titles, detailed descriptions, hints, and complexity tags (`low`, `medium`, `high`).
-3. **Step Selection:** Interactively select which steps to execute.
-4. **Staged Execution & Approval:** Executes selected steps sequentially and presents unified diffs for review.
-
-### ❓ 3. Ask Mode
-Ask questions about your codebase or external documentation URLs:
-- Operates in read-only mode (no filesystem modifications except optional markdown export).
-- Automatically inspects the local codebase (`analyze_codebase`, `list_files`, `read_file`) to answer project questions.
-- Renders answers in rich terminal Markdown.
-- Prompts to optionally export Q&A logs to a local `.md` file.
+While it works, press **Esc** to interrupt. At the prompt, **Ctrl+C** clears the line, or quits if it is empty.
 
 ---
 
-## ⚡ Inference Engine & Hardware Acceleration
+## ⚡ Speed
 
-AdiClaw includes a dedicated inference optimization engine to maximize generation speed and minimize latency:
+- The prompt appears at once. MCP servers connect and the model loads in the background.
+- Local models read the system prompt and tools before your first message.
+- Thinking is off by default for local models, because it means a long wait before the answer. Set `ADICLAW_THINK=1` or use `/think on` for hard tasks.
+- Install [ripgrep](https://github.com/BurntSushi/ripgrep) for faster search in large projects.
 
-- **Apple Silicon Hardware Tuning:** Automatically inspects CPU core topology (Performance vs Efficiency cores), offloads to Metal GPU (`num_gpu: 99`), and optimizes prompt batching.
-- **Context Window Management:** Right-sized KV context (`16,384` tokens) comfortably accommodates all local tools, MCP tools (GitHub & YouTube), and workspace files without context degradation.
-- **Prompt Prefix Caching:** Memoizes invariant system prompts and tool schemas to accelerate repeated turns.
-- **Turn Delta Compression:** Compresses older conversation turns during long-running agent loops while keeping the most recent turns uncompressed.
-- **Telemetry & Monitoring:** Intercepts stream chunks to track Time-To-First-Token (TTFT) and throughput (TPS) live.
-
-```bash
-# Check inference telemetry & cache metrics
-adiclaw > /inference
-
-# Pre-warm model weights into Unified Memory
-adiclaw > /inference warmup
-```
+The model sets the ceiling: a small local model answers more slowly, and less well, than a hosted one.
 
 ---
 
@@ -199,23 +127,10 @@ adiclaw > /inference warmup
 
 ## 💻 Usage
 
-Start the interactive CLI:
+Start it in the project you want to work on:
 
 ```bash
-bun run index.ts wakeup
-```
-
-Or execute directly via Bun:
-
-```bash
-bun index.ts wakeup
-```
-
-### CLI Sub-Commands
-
-```bash
-adiclaw wakeup     # Launches the banner menu and REPL
-adiclaw new        # Create a new adiclaw project
+bun run index.ts
 ```
 
 ---
@@ -225,40 +140,18 @@ adiclaw new        # Create a new adiclaw project
 ```
 adiclaw/
 ├── index.ts                     # CLI Entry point (Commander.js)
-├── ai/
-│   ├── ai.config.ts             # Inference Engine model integration
-│   ├── provider.ts              # Provider interface
-│   └── session/                 # Session management & token tracker
-├── inference/                   # 🚀 AdiClaw Inference Engine
-│   ├── engine.ts                # Core engine orchestration
-│   ├── adapter.ts               # Vercel AI SDK middleware wrapper
-│   ├── hardware.ts              # Apple Silicon Metal hardware detection & tuning
-│   ├── manager.ts               # Model pre-warming & keep-alive manager
-│   ├── types.ts                 # Inference request/response & metrics types
-│   ├── cache/                   # Prompt prefix cache & context optimizer
-│   ├── router/                  # Mode-aware runtime routing
-│   ├── runtimes/                # Ollama, llama.cpp, OpenRouter runtimes
-│   └── telemetry/               # TTFT, TPS, and status metrics collector
-├── commands/                    # Slash command definitions & router
-│   ├── agent.ts                 # /agent command
-│   ├── ask.ts                   # /ask command
-│   ├── plan.ts                  # /plan command
-│   ├── inference.ts             # /inference telemetry & warmup
-│   ├── model.ts                 # /model switcher
-│   ├── status.ts                # /status dashboard
-│   └── youtube.ts               # /youtube analytics
-├── mcp/                         # Model Context Protocol registry & providers
-│   ├── providers/github.ts      # GitHub MCP provider
-│   └── providers/youtube.ts     # YouTube MCP provider
+├── ai/                 # Provider, model and session statistics
+├── inference/          # Model adapter, context trimming, timing
+├── context/            # System prompt and memory lookup
 ├── modes/
-│   ├── agent/                   # Autonomous coding agent loop & tools
-│   ├── ask/                     # Read-only Q&A orchestrator
-│   └── plan/                    # Multi-step goal planner
-├── workspace/                   # Local file scanner, summary & cache
-└── tui/
-    ├── repl.ts                  # Interactive readline REPL with / and @ triggers
-    ├── terminal-md.ts           # Terminal Markdown renderer
-    └── wakeup.ts                # ASCII Figlet banner & boot sequence
+│   ├── session.ts      # The conversation shared by every mode
+│   ├── run-turn.ts     # One model turn: streaming, errors, interruption
+│   ├── agent/          # Tools, shell, permissions, diffs
+│   └── plan/           # Planner
+├── mcp/                # GitHub and YouTube integrations
+├── workspace/          # File walking and protected-file policy
+├── commands/           # Slash commands
+└── tui/                # Prompt, status line, Markdown streaming, Esc
 ```
 
 ---
@@ -266,7 +159,6 @@ adiclaw/
 ## 🧰 Tech Stack
 
 - **Runtime:** [Bun](https://bun.sh)
-- **Inference Optimization:** Custom AdiClaw Engine (TTFT Pre-Warming, Prefix Caching, Metal Acceleration)
 - **AI Integration:** [Vercel AI SDK](https://sdk.vercel.ai/docs), [Ollama](https://ollama.ai), [`@openrouter/ai-sdk-provider`](https://www.npmjs.com/package/@openrouter/ai-sdk-provider)
 - **Protocol:** [Model Context Protocol (MCP)](https://modelcontextprotocol.io)
 - **Web Crawling:** [`@mendable/firecrawl-js`](https://www.npmjs.com/package/@mendable/firecrawl-js)

@@ -1,68 +1,60 @@
 import chalk from "chalk";
 import { isCancel, select } from "@clack/prompts";
 import { activity } from "../../tui/activity";
-import { mcpRegistry } from "../../mcp";
+import { stripControl } from "../../tui/text";
 
 export type PermissionAnswer = "once" | "always" | "deny";
-export type AskPermission = (toolName: string, args: unknown) => Promise<PermissionAnswer>;
 
-/**
- * Built-in tools that run without a prompt: they only read, or they stage a
- * change that is reviewed before it is applied. Anything not listed asks.
- */
-const AUTO_APPROVED = new Set([
-    "read_file",
-    "list_files",
-    "search_files",
-    "analyze_codebase",
-    "list_skills",
-    "read_skill",
-    "obsidian_search",
-    "obsidian_read",
-    "search_memory",
-    "save_memory",
-    "manage_tasks",
-    "web_search",
-    "web_crawl",
-    "fetch_url",
-    // Staged until the approval step
-    "create_file",
-    "modify_file",
-    "delete_file",
-    "create_folder",
-    "execute_shell",
-]);
-
-export function needsPermission(toolName: string): boolean {
-    return !AUTO_APPROVED.has(toolName) && !mcpRegistry.isReadOnly(toolName);
+export interface PermissionRequest {
+    /** What "always" remembers for the rest of the session. */
+    key: string;
+    alwaysLabel: string;
+    title: string;
+    /** Command, diff or arguments, safe to print. */
+    detail: string;
 }
 
-/** Show arguments in full where possible, with terminal control characters removed. */
+/**
+ * How a tool is allowed to run. "auto" tools only read. Any other tool runs
+ * alone and in the order the model called it, after its request is approved.
+ */
+export type ToolPolicy = "auto" | ((args: any) => "auto" | (() => PermissionRequest | Promise<PermissionRequest>));
+
+export type AskPermission = (request: PermissionRequest) => Promise<PermissionAnswer>;
+
+/** Arguments in full where possible, without anything that can drive the terminal. */
 export function formatArgs(args: unknown, limit = 2000): string {
-    const text = (JSON.stringify(args, null, 2) ?? "").replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "?");
+    const text = stripControl(JSON.stringify(args, null, 2) ?? "");
     return text.length > limit
         ? `${text.slice(0, limit)}\n… ${text.length - limit} more characters not shown`
         : text;
 }
 
-async function askUser(toolName: string, args: unknown): Promise<PermissionAnswer> {
+/** Takes the keyboard from the interrupt listener while a prompt is open. */
+let pauseKeyboard: (() => () => void) | undefined;
+export function setKeyboardOwner(pause: (() => () => void) | undefined) {
+    pauseKeyboard = pause;
+}
+
+async function askUser(request: PermissionRequest): Promise<PermissionAnswer> {
     if (!process.stdin.isTTY) return "deny"; // nobody can answer
 
-    const resume = activity.pause();
+    const resumeActivity = activity.pause();
+    const resumeKeyboard = pauseKeyboard?.();
     try {
-        console.log(`\n${chalk.yellow("Permission needed:")} ${chalk.bold(toolName)}\n${chalk.dim(formatArgs(args))}`);
+        console.log(`\n${chalk.yellow("●")} ${chalk.bold(request.title)}\n${request.detail}`);
         const answer = await select<PermissionAnswer>({
-            message: `Allow ${toolName}?`,
+            message: "Allow this?",
             options: [
-                { value: "once", label: "Yes, once" },
-                { value: "always", label: `Yes, and allow ${toolName} for this session` },
+                { value: "once", label: "Yes" },
+                { value: "always", label: `Yes, and allow ${request.alwaysLabel} for this session` },
                 { value: "deny", label: "No" },
             ],
-            initialValue: "deny",
         });
         return isCancel(answer) ? "deny" : answer;
     } finally {
-        resume();
+        resumeKeyboard?.();
+        resumeActivity();
     }
 }
 
@@ -72,35 +64,55 @@ export class PermissionGate {
 
     constructor(private readonly ask: AskPermission = askUser) { }
 
-    /** Resolves to whether the call may run. Prompts appear one at a time. */
-    check(toolName: string, args: unknown): Promise<boolean> {
-        if (!needsPermission(toolName)) return Promise.resolve(true);
-
-        const turn = this.queue.then(async () => {
-            if (this.allowed.has(toolName)) return true;
-            const answer = await this.ask(toolName, args);
-            if (answer === "always") this.allowed.add(toolName);
-            return answer !== "deny";
+    /** Run `execute` after everything queued before it, if the request is allowed. */
+    run<T>(
+        request: () => PermissionRequest | Promise<PermissionRequest>,
+        execute: () => Promise<T>,
+        signal?: AbortSignal,
+    ): Promise<T | string> {
+        const result = this.queue.then(async () => {
+            signal?.throwIfAborted();
+            const details = await request();
+            if (!this.allowed.has(details.key)) {
+                const answer = await this.ask(details);
+                signal?.throwIfAborted();
+                if (answer === "deny") {
+                    return "Permission denied by the user. Do not retry it; continue another way or ask them.";
+                }
+                if (answer === "always") this.allowed.add(details.key);
+            }
+            return await execute();
         });
-        this.queue = turn.catch(() => undefined);
-        return turn;
+        this.queue = result.catch(() => undefined);
+        return result;
+    }
+
+    reset() {
+        this.allowed.clear();
     }
 }
 
-export const permissionGate = new PermissionGate();
-
-/** Put every tool in a set behind the gate. */
-export function guardTools<T extends Record<string, any>>(tools: T, gate: PermissionGate = permissionGate): T {
-    return Object.fromEntries(
-        Object.entries(tools).map(([name, tool]) => [
-            name,
-            {
-                ...tool,
-                execute: async (args: unknown, options: unknown) =>
-                    (await gate.check(name, args))
-                        ? tool.execute(args, options)
-                        : `Permission denied: the user did not allow ${name}. Do not retry it; continue another way or ask them.`,
-            },
-        ]),
-    ) as T;
+/** Put every tool behind the gate. A tool without a policy always asks. */
+export function guardTools<T extends Record<string, any>>(
+    tools: T,
+    policies: Record<string, ToolPolicy>,
+    gate: PermissionGate,
+): T {
+    const guarded = Object.entries(tools).map(([name, tool]) => {
+        const execute = async (args: any, options: any) => {
+            const policy: ToolPolicy = Object.hasOwn(policies, name)
+                ? policies[name]!
+                : () => () => ({
+                    key: `tool:${name}`,
+                    alwaysLabel: name,
+                    title: name,
+                    detail: chalk.dim(formatArgs(args)),
+                });
+            const decision = policy === "auto" ? "auto" : policy(args);
+            if (decision === "auto") return await tool.execute(args, options);
+            return await gate.run(decision, async () => tool.execute(args, options), options?.abortSignal);
+        };
+        return [name, { ...tool, execute }];
+    });
+    return Object.fromEntries(guarded) as T;
 }

@@ -3,53 +3,78 @@ export interface TurnOptions {
     agent: { stream(options: any): PromiseLike<any> };
     history: any[];
     input: string;
-    onStepFinish?: (step: any) => void;
+    signal?: AbortSignal;
+    /** Every stream part, as it arrives. */
+    onPart?: (part: any) => void;
 }
 
 export interface TurnResult {
     /** Full conversation, to pass as `history` for the next turn. */
     messages: any[];
     text: string;
+    steps: number;
+    interrupted: boolean;
     error?: unknown;
 }
 
 /**
- * Run one user turn. Model errors are returned, not thrown, and `messages`
- * always holds the user's input and every completed step, so a failed turn
- * does not cost the conversation.
+ * Run one user turn. Errors and interruptions are returned, not thrown, and
+ * `messages` always holds the user's input, every completed step and any text
+ * already shown, so neither costs the conversation.
  */
-export async function runTurn({ agent, history, input, onStepFinish }: TurnOptions): Promise<TurnResult> {
-    const sent = [...history, { role: "user", content: input }];
-    const generated: any[] = [];
+export async function runTurn({ agent, history, input, signal, onPart }: TurnOptions): Promise<TurnResult> {
+    const messages = [...history, { role: "user", content: input }];
+    let steps = 0;
+    let text = "";
+    let usedTools = false;
+    let error: unknown;
 
     try {
         const result = await agent.stream({
-            messages: sent,
+            messages: [...messages],
+            abortSignal: signal,
             onError: () => { }, // the SDK default prints a raw stack trace; the caller reports the error
             onStepFinish: (step: any) => {
                 // `result.response.messages` covers the last step only, so collect all of them
-                generated.push(...step.response.messages);
-                onStepFinish?.(step);
+                messages.push(...step.response.messages);
+                steps++;
             },
         });
 
-        // Errors arrive as stream parts. `result.text` alone would hide the cause.
-        let error: unknown;
         for await (const part of result.fullStream) {
-            if (part.type === "error") error ??= part.error;
+            if (part.type === "start-step") {
+                text = "";
+                usedTools = false;
+            } else if (part.type === "text-delta") {
+                text += part.text;
+            } else if (part.type === "tool-call") {
+                usedTools = true;
+            } else if (part.type === "error") {
+                error ??= part.error;
+            }
+            onPart?.(part);
         }
-        if (error) return { messages: [...sent, ...generated], text: "", error };
-
-        return { messages: [...sent, ...generated], text: await result.text };
-    } catch (error) {
-        return { messages: [...sent, ...generated], text: "", error };
+    } catch (caught) {
+        error ??= caught;
     }
+
+    if (signal?.aborted) {
+        const note = usedTools
+            ? "[Interrupted by the user. The last tool calls may have taken effect.]"
+            : "[Interrupted by the user.]";
+        messages.push({ role: "assistant", content: text ? `${text}\n\n${note}` : note });
+        return { messages, text, steps, interrupted: true };
+    }
+    return { messages, text, steps, interrupted: false, error };
 }
 
 /** One readable line for a model error, looking through retry wrappers. */
 export function describeError(error: unknown): string {
     const cause: any = (error as any)?.lastError ?? error;
     const message = cause instanceof Error ? cause.message : String(cause);
+    if (/ECONNREFUSED|Unable to connect|fetch failed/i.test(message)) {
+        return `${message} Is the model server running? For Ollama: ollama serve`;
+    }
     return cause?.statusCode ? `${message} (HTTP ${cause.statusCode})` : message;
 }
 

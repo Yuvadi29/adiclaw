@@ -69,4 +69,28 @@ describe("runTurn", () => {
         expect(next.error).toBeUndefined();
         expect(next.text).toBe("recovered");
     });
+
+    test("an interruption keeps the text shown so far", async () => {
+        const controller = new AbortController();
+        const slow = (): any => ({
+            stream: simulateReadableStream({
+                chunkDelayInMs: 20,
+                chunks: [
+                    { type: "stream-start", warnings: [] },
+                    { type: "text-start", id: "1" },
+                    ...Array.from({ length: 200 }, () => ({ type: "text-delta", id: "1", delta: "word " })),
+                ],
+            }),
+        });
+        const { agent } = agentWith(slow, () => say("ok"));
+        const started = Date.now();
+        const turn = await runTurn({
+            agent, history: [], input: "write", signal: controller.signal,
+            onPart: (part) => { if (part.type === "text-delta") controller.abort(); },
+        });
+        expect(Date.now() - started).toBeLessThan(2_000);
+        expect(turn.interrupted).toBe(true);
+        expect(messageText(turn.messages.at(-1))).toMatch(/^word [^]*Interrupted by the user/);
+        expect((await runTurn({ agent, history: turn.messages, input: "go on" })).text).toBe("ok");
+    });
 });

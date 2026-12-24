@@ -66,7 +66,7 @@ export class OllamaRuntime extends BaseRuntime {
   /**
    * Pre-load model weights into GPU / unified memory and set keep-alive
    */
-  async warmup(modelId?: string): Promise<boolean> {
+  override async warmup(modelId?: string): Promise<boolean> {
     const model = modelId || process.env.ADICLAW_MODEL || "gemma4:latest";
     const hw = macHardware.getProfile();
     try {
@@ -77,10 +77,8 @@ export class OllamaRuntime extends BaseRuntime {
           model,
           prompt: "",
           keep_alive: "2h",
-          options: {
-            ...hw.optimalSettings,
-            num_ctx: 4096,
-          },
+          // Same options as chat: a different num_ctx makes Ollama load the model again
+          options: hw.optimalSettings,
         }),
         signal: AbortSignal.timeout(15000),
       });

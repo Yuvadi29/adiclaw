@@ -1,164 +1,121 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { wrapLanguageModel, type LanguageModel } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { createOllama } from "ai-sdk-ollama";
 import type { InferenceMode } from "./types";
 import { aiSession } from "../ai/session";
-import { sessionTracker } from "../ai/session/session-tracker";
-import { promptPrefixCache } from "./cache/prompt-cache";
 import { contextOptimizer } from "./cache/context-optimizer";
-import { toolSchemaCache } from "./cache/tool-cache";
-import { metricsCollector } from "./telemetry/metrics-collector";
-import { randomUUID } from "node:crypto";
-
 import { macHardware } from "./hardware";
+import { metricsCollector } from "./telemetry/metrics-collector";
 
 const openRouter = createOpenRouter({
   apiKey: process.env.OPENROUTER_API_KEY || "",
 });
 
-const ollama = createOllama();
+/**
+ * The Ollama provider drops the caller's abort signal, so a cancelled answer
+ * would keep the GPU busy and delay the next one. Carry the signal to fetch.
+ */
+const abortSignals = new AsyncLocalStorage<AbortSignal | undefined>();
+const ollama = createOllama({
+  fetch: ((input: any, init?: RequestInit) => {
+    const signals = [abortSignals.getStore(), init?.signal].filter((s): s is AbortSignal => Boolean(s));
+    return fetch(input, signals.length ? { ...init, signal: AbortSignal.any(signals) } : init);
+  }) as typeof fetch,
+});
 
 /** Assumed window for cloud models, whose real limit is not looked up. */
 const CLOUD_CONTEXT_TOKENS = 100_000;
 /** Room left for the model's reply. */
 const REPLY_TOKENS = 2_048;
 
-/**
- * Creates an inference-optimized LanguageModel for Vercel AI SDK
- * Integrates transparently into ToolLoopAgent, streamText, and generateText.
- */
+function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 3.8);
+}
+
+/** The session's model for the AI SDK, with context trimming and timing. */
 export function createInferenceModel(mode?: InferenceMode): LanguageModel {
   const session = aiSession.get();
   const provider = (session.provider || "ollama").toLowerCase();
-  const modelName = session.model || (provider === "ollama" ? "gemma4:latest" : "anthropic/claude-3.5-sonnet");
+  const modelName = session.model || (provider === "ollama" ? "gemma4:latest" : "openrouter/free");
 
   let baseModel: any;
   let contextWindow = CLOUD_CONTEXT_TOKENS;
   if (provider === "openrouter") {
-    baseModel = openRouter(modelName);
+    // Most providers reuse a repeated prompt start by themselves. Anthropic models need asking.
+    baseModel = openRouter(
+      modelName,
+      modelName.startsWith("anthropic/") ? { cache_control: { type: "ephemeral" } } : {},
+    );
   } else {
-    // Ollama with Apple Silicon Metal GPU/CPU acceleration
     const hw = macHardware.getOptionsForMode(mode);
     contextWindow = hw.num_ctx || 16384;
     baseModel = ollama(modelName, {
       keep_alive: "2h",
+      // Unset, a thinking model reasons first and the provider hides it: a long silent wait
+      think: session.think ?? false,
+      // Adds its own retries on top of the agent loop's
+      reliableToolCalling: false,
       options: {
-        num_ctx: hw.num_ctx || 16384,
-        num_thread: hw.num_thread || 10,
-        num_gpu: hw.num_gpu || 99,
-        num_batch: hw.num_batch || 1024,
-        num_ubatch: hw.num_ubatch || 512,
+        num_ctx: contextWindow,
+        num_thread: hw.num_thread,
+        num_gpu: hw.num_gpu,
+        num_batch: hw.num_batch,
         temperature: hw.temperature ?? 0.6,
       },
     });
   }
 
-  // Wrap the model with our inference engine optimization middleware
   return wrapLanguageModel({
     model: baseModel,
     middleware: {
-      transformParams: async ({ type, params }) => {
-        // 1. Optimize prompt history for repeated turns and context budgeting
-        if (params.prompt && Array.isArray(params.prompt)) {
-          const systemMsg = params.prompt.find((m: any) => m.role === "system");
-          const systemText = systemMsg ? (typeof systemMsg.content === "string" ? systemMsg.content : JSON.stringify(systemMsg.content)) : "";
+      transformParams: async ({ params }) => {
+        // Shorten old tool results, but only once the conversation outgrows the window
+        const system = params.prompt.filter((m) => m.role === "system");
+        const rest = params.prompt.filter((m) => m.role !== "system");
+        if (rest.length <= 6) return params;
 
-          // 2. Check prefix cache on invariant prefix (System + Tools)
-          const prefixInvariant = contextOptimizer.buildInvariantPrefix(
-            systemText,
-            params.tools as any,
-          );
-          promptPrefixCache.checkPrefix(prefixInvariant);
-
-          // Shorten old tool results, but only once the conversation outgrows the window
-          if (params.prompt.length > 6) {
-            const otherMessages = params.prompt.filter((m: any) => m.role !== "system");
-            const fixedTokens = promptPrefixCache.estimateTokens(systemText + JSON.stringify(params.tools ?? []));
-            const optResult = contextOptimizer.optimizeMessages(otherMessages, systemText, {
-              maxRecentDetailedTurns: 3,
-              maxToolResultChars: 2000,
-              maxContextTokens: Math.max(0, contextWindow - REPLY_TOKENS - fixedTokens),
-            });
-
-            const newPrompt: any[] = [];
-            if (systemMsg) {
-              newPrompt.push(systemMsg);
-            }
-            newPrompt.push(...optResult.optimizedMessages);
-
-            return {
-              ...params,
-              prompt: newPrompt,
-            };
-          }
-        }
-
-        return params;
+        const fixedTokens = estimateTokens(JSON.stringify([system, params.tools ?? []]));
+        const { optimizedMessages } = contextOptimizer.optimizeMessages(rest, undefined, {
+          maxRecentDetailedTurns: 3,
+          maxToolResultChars: 2000,
+          maxContextTokens: Math.max(0, contextWindow - REPLY_TOKENS - fixedTokens),
+        });
+        return { ...params, prompt: [...system, ...optimizedMessages] };
       },
 
       wrapStream: async ({ doStream, params }) => {
         const requestId = `inf_${randomUUID()}`;
-        const startedAt = Date.now();
         metricsCollector.initRequest(requestId, provider as any, modelName);
 
-        const result = await doStream();
-        let firstTokenAt: number | undefined;
-        let totalOutputTokens = 0;
+        let result;
+        try {
+          result = await abortSignals.run(params.abortSignal, () => doStream());
+        } catch (error) {
+          metricsCollector.recordFailure(requestId, params.abortSignal?.aborted);
+          throw error;
+        }
 
-        // Wrap stream to intercept first token timing (TTFT) and throughput (TPS)
-        const transformStream = new TransformStream({
-          transform(chunk, controller) {
-            if (firstTokenAt === undefined) {
-              const chunkType = (chunk as any).type;
-              if (chunkType === "text-delta" || chunkType === "tool-call") {
-                firstTokenAt = Date.now();
-                metricsCollector.recordFirstToken(requestId);
-              }
-            }
-            if ((chunk as any).type === "text-delta" && ((chunk as any).delta || (chunk as any).textDelta)) {
-              totalOutputTokens++;
+        const timing = new TransformStream({
+          transform(chunk: any, controller) {
+            if (chunk.type === "text-delta" || chunk.type === "reasoning-delta" || chunk.type === "tool-call") {
+              metricsCollector.recordFirstToken(requestId);
+            } else if (chunk.type === "finish") {
+              const input = chunk.usage?.inputTokens;
+              const output = chunk.usage?.outputTokens?.total;
+              metricsCollector.recordCompletion(requestId, {
+                input: input?.total,
+                output,
+                total: (input?.total ?? 0) + (output ?? 0),
+                cached: input?.cacheRead ?? 0,
+                cacheHit: (input?.cacheRead ?? 0) > 0,
+              });
             }
             controller.enqueue(chunk);
           },
-          flush() {
-            // Stream completed
-            const completedAt = Date.now();
-            const totalDuration = completedAt - startedAt;
-            const ttft = firstTokenAt ? firstTokenAt - startedAt : totalDuration;
-            const genDuration = firstTokenAt ? completedAt - firstTokenAt : totalDuration;
-            const tps = genDuration > 0 ? Number(((totalOutputTokens / genDuration) * 1000).toFixed(1)) : 0;
-
-            metricsCollector.recordCompletion(requestId, {
-              output: totalOutputTokens,
-              total: totalOutputTokens,
-              cacheHit: promptPrefixCache.getStats().totalHits > 0,
-            });
-          },
         });
-
-        return {
-          ...result,
-          stream: result.stream.pipeThrough(transformStream),
-        };
-      },
-
-      wrapGenerate: async ({ doGenerate, params }) => {
-        const requestId = `inf_${randomUUID()}`;
-        metricsCollector.initRequest(requestId, provider as any, modelName);
-        try {
-          const result = await doGenerate();
-          const usage = result.usage;
-          metricsCollector.recordCompletion(requestId, {
-            input: usage?.inputTokens,
-            output: usage?.outputTokens,
-            total: usage?.totalTokens,
-            cacheHit: promptPrefixCache.getStats().totalHits > 0,
-          });
-          return result;
-        } catch (err) {
-          metricsCollector.recordFailure(requestId);
-          throw err;
-        }
+        return { ...result, stream: result.stream.pipeThrough(timing) };
       },
     },
   });

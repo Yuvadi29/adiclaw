@@ -18,8 +18,8 @@ program
   });
 
 program
-  .command("wakeup")
-  .description("Show the Banner and pick cli or telegram mode")
+  .command("wakeup", { isDefault: true })
+  .description("Start AdiClaw in this folder")
   .action(async () => {
     await runWakeUp();
   });

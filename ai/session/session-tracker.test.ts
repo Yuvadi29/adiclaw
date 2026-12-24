@@ -30,7 +30,7 @@ describe("SessionTracker", () => {
 
     test("classifies tool categories accurately", () => {
         expect(classifyTool("read_file")).toBe("workspace");
-        expect(classifyTool("modify_file")).toBe("workspace");
+        expect(classifyTool("edit_file")).toBe("workspace");
         expect(classifyTool("search_files")).toBe("workspace");
         expect(classifyTool("youtube_analytics")).toBe("mcp");
         expect(classifyTool("github_create_issue")).toBe("mcp");

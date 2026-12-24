@@ -5,7 +5,6 @@ import { sessionTracker } from "../ai/session/session-tracker";
 import { workspace } from "../workspace/index";
 
 import { inferenceEngine } from "../inference";
-import { promptPrefixCache } from "../inference/cache/prompt-cache";
 
 function visibleLength(str: string): number {
     // Strip ANSI escape codes to get accurate visible character length
@@ -21,7 +20,6 @@ export const statusCommand: Command = {
         const metrics = sessionTracker.get();
         const stats = workspace.getStats();
         const infStatus = inferenceEngine.getStatus();
-        const cacheStats = promptPrefixCache.getStats();
 
         const elapsed = Date.now() - metrics.startedAt;
         const mins = Math.floor(elapsed / 60_000);
@@ -75,7 +73,7 @@ export const statusCommand: Command = {
         const ttftStr = infStatus.averageTTFT > 0 ? `${infStatus.averageTTFT} ms` : "Ready";
         const tpsStr = infStatus.averageTPS > 0 ? `${infStatus.averageTPS} tok/s` : "Ready";
         console.log(padLine(`  ${label("Avg TTFT:")} ${chalk.greenBright.bold(ttftStr)} • ${label("Avg TPS:").trim()} ${chalk.yellowBright.bold(tpsStr)}`));
-        console.log(padLine(`  ${label("Prefix Cache:")} ${chalk.cyanBright.bold(`${cacheStats.hitRatePercentage}% hit rate`)} ${chalk.dim(`(${cacheStats.totalTokensSaved.toLocaleString()} tokens saved)`)}`));
+        console.log(padLine(`  ${label("Prefix Cache:")} ${chalk.cyanBright.bold(`${infStatus.cacheHitRate}% hit rate`)} ${chalk.dim(`(${infStatus.totalCachedTokens.toLocaleString()} tokens reused)`)}`));
 
         console.log(border("├" + "─".repeat(width - 2) + "┤"));
 

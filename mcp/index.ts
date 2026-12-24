@@ -1,50 +1,50 @@
-import { MCPRegistry, safeToolName } from "./registry";
-import { createMCPProvider } from "./runtime/client";
-import { githubProviderConfig } from "./providers/github";
 import { tool } from "ai";
-import { youtubeMCPProvider, createYouTubeTools } from "./providers/youtube";
-import chalk from "chalk";
+import { MCPRegistry, safeToolName } from "./registry";
+import { githubProviderConfig } from "./providers/github";
+import { youtubeMCPProvider } from "./providers/youtube";
 
 export const mcpRegistry = new MCPRegistry();
 
-export async function initMCP() {
-    // 1. Register Native YouTube MCP provider for Coding Adda
-    try {
-        mcpRegistry.register(youtubeMCPProvider);
-        console.log(chalk.gray(`Registered MCP provider: ${youtubeMCPProvider.name} (${youtubeMCPProvider.getTools().length} tools)`));
-    } catch (err) {
-        console.error("Failed to initialize YouTube MCP provider:", err);
-    }
+let connecting: Promise<void> | undefined;
 
-    // 2. Register GitHub Stdio MCP provider if token is present
-    if (process.env.GITHUB_PERSONAL_ACCESS_TOKEN) {
-        try {
-            const githubProvider = await createMCPProvider(githubProviderConfig);
-            mcpRegistry.register(githubProvider);
-            console.log(chalk.gray(`Registered MCP provider: ${githubProvider.name}`));
-        } catch (err) {
-            console.error("Failed to initialize Github MCP provider:", err);
+/** Names of the integrations that are set up, whether or not they have connected yet. */
+export function configuredIntegrations(): string[] {
+    return ["youtube", ...(process.env.GITHUB_PERSONAL_ACCESS_TOKEN ? ["github"] : [])];
+}
+
+/** Connect once, in the background. Failures are kept for whoever asks for the tools. */
+export function initMCP(): Promise<void> {
+    connecting ??= (async () => {
+        mcpRegistry.register(youtubeMCPProvider);
+        if (process.env.GITHUB_PERSONAL_ACCESS_TOKEN) {
+            const { createMCPProvider } = await import("./runtime/client");
+            mcpRegistry.register(await createMCPProvider(githubProviderConfig));
         }
-    }
+    })();
+    connecting.catch(() => { }); // reported by loadIntegration
+    return connecting;
+}
+
+/** Wait for an integration and return its tools. Throws with the reason if it is unavailable. */
+export async function loadIntegration(name: string, options: { readOnly?: boolean } = {}) {
+    if (!mcpRegistry.getProvider(name)) await initMCP();
+    if (!mcpRegistry.getProvider(name)) throw new Error(`Unknown integration: ${name}`);
+    return getAITools({ ...options, provider: name });
 }
 
 /** MCP tools for an agent. `readOnly` leaves out every tool that can change something. */
-export function getAITools(options: { readOnly?: boolean } = {}) {
+export function getAITools(options: { readOnly?: boolean; provider?: string } = {}) {
+    const providers = mcpRegistry.getProviders().filter((p) => !options.provider || p.name === options.provider);
     const aiTools: Record<string, any> = {};
-    const mcpTools = mcpRegistry.getTools();
-    
-    for (const mcpTool of mcpTools) {
+
+    for (const mcpTool of providers.flatMap((p) => p.getTools())) {
         const safeName = safeToolName(mcpTool.name);
         if (options.readOnly && !mcpRegistry.isReadOnly(safeName)) continue;
         aiTools[safeName] = tool({
             description: mcpTool.description,
             inputSchema: mcpTool.schema,
-            execute: async (args: any) => {
-                return await mcpTool.execute(args);
-            }
+            execute: async (args: any) => await mcpTool.execute(args),
         });
     }
     return aiTools;
 }
-
-export { youtubeMCPProvider, createYouTubeTools };

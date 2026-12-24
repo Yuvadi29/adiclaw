@@ -1,679 +1,397 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import type { AgentConfig, ActionLog } from "./types";
-import { ActionTracker } from "./action-tracker";
-import { activityEvents } from "./activity-events";
-import { sessionTracker } from "../../ai/session/session-tracker";
-import { workspace } from "../../workspace";
-import { createGlobMatcher, walk } from "../../workspace/workspace";
-import { isExcluded, resolveInside, type AccessKind } from "../../workspace/policy";
-import { buildWorkspaceSummary } from "../../workspace/summary";
 import { memory } from "../../memory";
+import { isExcluded, resolveInside, type AccessKind } from "../../workspace/policy";
+import { createGlobMatcher, walk } from "../../workspace/workspace";
+import { sessionTracker } from "../../ai/session/session-tracker";
+import { run } from "./shell";
 
+const MAX_READ_LINES = 2_000;
+const MAX_READ_CHARS = 30_000;
+const MAX_LINE_CHARS = 1_000;
+const MAX_FILE_BYTES = 20_000_000;
+const MAX_RESULTS = 200;
+const MAX_CHECKPOINTS = 20;
+
+/** A file change worked out against the disk, ready to be shown and applied. */
+export interface FileChange {
+    path: string;
+    /** `null` when the file does not exist. */
+    before: string | null;
+    after: string | null;
+}
+
+interface FileCheckpoint {
+    before: string | null;
+    after: string | null;
+}
+
+export interface ShellOptions {
+    timeoutSeconds?: number;
+    signal?: AbortSignal;
+    onOutput?: (chunk: string) => void;
+}
+
+export interface GrepOptions {
+    path?: string;
+    glob?: string;
+    ignoreCase?: boolean;
+    signal?: AbortSignal;
+}
+
+function clipLine(line: string): string {
+    return line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}… [line cut]` : line;
+}
+
+function capped(lines: string[], empty: string): string {
+    if (lines.length === 0) return empty;
+    if (lines.length <= MAX_RESULTS) return lines.join("\n");
+    return `${lines.slice(0, MAX_RESULTS).join("\n")}\n… ${lines.length - MAX_RESULTS} more. Narrow the search.`;
+}
+
+/** Runs the agent's tools directly on the workspace. */
 export class ToolExecutor {
-    private overlay = new Map<string, string>();
-    private deleted = new Set<string>();
-    // Normalizing filePaths
-    private readonly norm = (rel: string) => path.posix.normalize(rel.split(path.sep).join('/').replace(/^\.\//, ""));
+    /** Files changed in each turn, newest last, for `undo`. */
+    private checkpoints: Map<string, FileCheckpoint>[] = [];
 
-    constructor(
-        private readonly tracker: ActionTracker,
-        private readonly config: AgentConfig,
-    ) { }
+    constructor(readonly root: string) { }
 
-    private runWithActivity<T>(
-        message: string,
-        fn: () => T,
-        isSilent: boolean = false,
-        toolName?: string,
-        args?: any
-    ): T {
-        const start = Date.now();
-        activityEvents.start({
-            message,
-            toolName,
-            args,
-            isSilent,
-        });
+    // --- Paths ---
 
-        try {
-            const result = fn();
-            if (result instanceof Promise) {
-                return (result as Promise<any>)
-                    .then((val) => {
-                        const durationMs = Date.now() - start;
-                        if (toolName) {
-                            sessionTracker.recordToolExecution(toolName, durationMs, true);
-                        }
-                        if (isSilent) {
-                            activityEvents.silentFinish({ message, toolName, args, durationMs, isSilent: true });
-                        } else {
-                            activityEvents.finish({ message, toolName, args, durationMs, isSilent: false });
-                        }
-                        return val;
-                    })
-                    .catch((err) => {
-                        const durationMs = Date.now() - start;
-                        if (toolName) {
-                            sessionTracker.recordToolExecution(toolName, durationMs, false);
-                        }
-                        activityEvents.fail({ message, toolName, args, durationMs, isSilent });
-                        throw err;
-                    }) as unknown as T;
-            }
-
-            const durationMs = Date.now() - start;
-            if (toolName) {
-                sessionTracker.recordToolExecution(toolName, durationMs, true);
-            }
-            if (isSilent) {
-                activityEvents.silentFinish({ message, toolName, args, durationMs, isSilent: true });
-            } else {
-                activityEvents.finish({ message, toolName, args, durationMs, isSilent: false });
-            }
-            return result;
-        } catch (err) {
-            const durationMs = Date.now() - start;
-            if (toolName) {
-                sessionTracker.recordToolExecution(toolName, durationMs, false);
-            }
-            activityEvents.fail({ message, toolName, args, durationMs, isSilent });
-            throw err;
-        }
+    private toRel(abs: string): string {
+        return path.relative(path.resolve(this.root), abs).split(path.sep).join("/") || ".";
     }
 
-    private resolveSafe(rel: string): string {
-        return resolveInside(this.config.codebasePath, rel).abs;
-    }
-
-    // Security layer: checks the path as written and the file it really points to
-    private assertNotExcluded(rel: string, op: string, kind: AccessKind = "read"): void {
-        const { abs, realRel } = resolveInside(this.config.codebasePath, rel);
-        const asWritten = path.relative(path.resolve(this.config.codebasePath), abs);
-        if (
-            isExcluded(asWritten, kind, this.config.excludePatterns) ||
-            isExcluded(realRel, kind, this.config.excludePatterns)
-        ) {
+    /** Resolve a path and apply policy to its name and to what it points at. */
+    private resolve(rel: string, op: string, kind: AccessKind = "read"): string {
+        const { abs, realRel } = resolveInside(this.root, rel);
+        if (isExcluded(this.toRel(abs), kind) || isExcluded(realRel, kind)) {
             throw new Error(`${op}: path is excluded by policy: ${rel}`);
         }
+        return abs;
     }
 
-    // Text of a file as the agent should see it: staged changes over the disk
-    async getEffectiveText(rel: string): Promise<string | undefined> {
-        const key = this.norm(rel);
-        if (this.deleted.has(key)) return undefined;
-        if (this.overlay.has(key)) return this.overlay.get(key);
-
-        const abs = this.resolveSafe(rel);
+    private async readText(abs: string, rel: string, op: string): Promise<string | null> {
         const stat = fs.statSync(abs, { throwIfNoEntry: false });
-        if (!stat?.isFile()) return undefined;
+        if (!stat) return null;
+        if (!stat.isFile()) throw new Error(`${op}: not a file: ${rel}`);
+        if (stat.size > MAX_FILE_BYTES) throw new Error(`${op}: file is too large: ${rel}`);
+        const bytes = await Bun.file(abs).bytes();
+        try {
+            // ignoreBOM keeps the byte-order mark, so an edit does not drop it
+            const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+            if (!text.includes("\0")) return text;
+        } catch {
+            // not UTF-8
+        }
+        throw new Error(`${op}: not a UTF-8 text file: ${rel}`);
+    }
+
+    // --- Reading ---
+
+    async readFile(rel: string, offset = 1, limit = MAX_READ_LINES): Promise<string> {
+        const text = await this.readText(this.resolve(rel, "read_file"), rel, "read_file");
+        if (text === null) throw new Error(`read_file: not found: ${rel}`);
+        sessionTracker.incrementFilesRead();
+        if (!text) return "(empty file)";
+
+        const lines = text.split(/\r?\n/);
+        if (lines.at(-1) === "") lines.pop();
+        const first = Math.max(1, offset);
+        if (first > lines.length) return `(the file has only ${lines.length} lines)`;
+
+        const shown: string[] = [];
+        let chars = 0;
+        for (const line of lines.slice(first - 1, first - 1 + Math.min(limit, MAX_READ_LINES))) {
+            const numbered = `${first + shown.length}\t${clipLine(line)}`;
+            chars += numbered.length + 1;
+            if (chars > MAX_READ_CHARS && shown.length > 0) break;
+            shown.push(numbered);
+        }
+        const last = first + shown.length - 1;
+        const more = last < lines.length
+            ? `\n(lines ${first}-${last} of ${lines.length}; continue with offset ${last + 1})`
+            : "";
+        return shown.join("\n") + more;
+    }
+
+    /** Allowed files under a folder, relative to the workspace. */
+    private async filesUnder(rel: string, op: string): Promise<{ base: string; files: string[] }> {
+        const abs = this.resolve(rel, op);
+        const stat = fs.statSync(abs, { throwIfNoEntry: false });
+        if (!stat) throw new Error(`${op}: not found: ${rel}`);
+        const base = this.toRel(abs);
+        if (stat.isFile()) return { base: path.posix.dirname(base), files: [base] };
+        const files = (await walk(abs)).files.map((f) => this.toRel(f.path));
+        return { base, files: files.filter((f) => !isExcluded(f)).sort() };
+    }
+
+    async listFiles(rel = ".", recursive = false): Promise<string> {
+        const { base, files } = await this.filesUnder(rel, "list_files");
+        const entries = new Set<string>();
+        for (const file of files) {
+            const inside = path.posix.relative(base, file);
+            const slash = inside.indexOf("/");
+            entries.add(recursive || slash === -1 ? inside : inside.slice(0, slash + 1));
+        }
+        return capped([...entries].sort(), "(empty)");
+    }
+
+    async searchFiles(pattern: string, rel = "."): Promise<string> {
+        const { base, files } = await this.filesUnder(rel, "search_files");
+        const matches = createGlobMatcher(pattern);
+        return capped(files.filter((f) => matches(f, path.posix.relative(base, f))), "(no matches)");
+    }
+
+    async grep(pattern: string, options: GrepOptions = {}): Promise<string> {
+        const rel = options.path ?? ".";
+        const abs = this.resolve(rel, "grep");
+        if (!fs.existsSync(abs)) throw new Error(`grep: not found: ${rel}`);
+
+        const rg = Bun.which("rg");
+        const lines = rg
+            ? await this.grepWithRipgrep(rg, pattern, abs, options)
+            : await this.grepInProcess(pattern, rel, options);
+        return capped(lines, "(no matches)");
+    }
+
+    private async grepWithRipgrep(rg: string, pattern: string, abs: string, options: GrepOptions): Promise<string[]> {
+        const args = [
+            "--no-config", "--no-heading", "--line-number", "--with-filename", "--null", "--color=never",
+            "--hidden", "--max-count=100", "--max-filesize=2M", "--sort=path",
+            ...(options.ignoreCase ? ["--ignore-case"] : []),
+            ...(options.glob ? ["--glob", options.glob] : []),
+            "--glob", "!.git", "--glob", "!node_modules",
+            "--regexp", pattern, "--", abs,
+        ];
+        const result = await run(rg, args, { cwd: this.root, timeoutMs: 30_000, signal: options.signal });
+        if (result.timedOut) throw new Error("grep: timed out; narrow the search");
+        if (result.exitCode === 2 && !result.output.includes("\0")) throw new Error(`grep: ${result.output.trim()}`);
+
+        const lines: string[] = [];
+        for (const line of result.output.split("\n")) {
+            const end = line.indexOf("\0");
+            if (end === -1) continue;
+            const file = this.toRel(line.slice(0, end));
+            if (!isExcluded(file)) lines.push(clipLine(`${file}:${line.slice(end + 1)}`));
+        }
+        return lines;
+    }
+
+    /** Fallback for machines without ripgrep. */
+    private async grepInProcess(pattern: string, rel: string, options: GrepOptions): Promise<string[]> {
+        const regex = new RegExp(pattern, options.ignoreCase ? "i" : "");
+        const { base, files } = await this.filesUnder(rel, "grep");
+        const matches = options.glob ? createGlobMatcher(options.glob) : () => true;
+
+        const lines: string[] = [];
+        for (const file of files) {
+            if (!matches(file, path.posix.relative(base, file))) continue;
+            options.signal?.throwIfAborted();
+            let text: string | null;
+            try {
+                const abs = this.resolve(file, "grep");
+                if (fs.statSync(abs).size > 2_000_000) continue;
+                text = await this.readText(abs, file, "grep");
+            } catch {
+                continue; // binary, unreadable, or a link that leaves the workspace
+            }
+            for (const [i, line] of (text ?? "").split(/\r?\n/).entries()) {
+                if (regex.test(line)) lines.push(clipLine(`${file}:${i + 1}:${line}`));
+            }
+            if (lines.length > MAX_RESULTS) break;
+        }
+        return lines;
+    }
+
+    // --- Changing files: prepare, show, then apply ---
+
+    async prepareWrite(rel: string, content: string): Promise<FileChange> {
+        const abs = this.resolve(rel, "write_file", "write");
+        return { path: this.toRel(abs), before: await this.readText(abs, rel, "write_file"), after: content };
+    }
+
+    async prepareEdit(rel: string, oldString: string, newString: string, replaceAll = false): Promise<FileChange> {
+        const abs = this.resolve(rel, "edit_file", "write");
+        const before = await this.readText(abs, rel, "edit_file");
+        if (before === null) throw new Error(`edit_file: not found: ${rel}`);
+        if (!oldString) throw new Error("edit_file: old_string is empty; use write_file to create or replace a file");
+        if (oldString === newString) throw new Error("edit_file: old_string and new_string are the same");
+
+        // Models write \n. Match the file's own line endings.
+        let from = oldString;
+        let to = newString;
+        if (!before.includes(from) && before.includes("\r\n")) {
+            from = from.replace(/\r?\n/g, "\r\n");
+            to = to.replace(/\r?\n/g, "\r\n");
+        }
+
+        const parts = before.split(from);
+        const count = parts.length - 1;
+        if (count === 0) {
+            throw new Error(`edit_file: old_string was not found in ${rel}. Read the file again and copy the text exactly, without line numbers.`);
+        }
+        if (count > 1 && !replaceAll) {
+            throw new Error(`edit_file: old_string appears ${count} times in ${rel}. Add surrounding lines to make it unique, or set replace_all.`);
+        }
+        return { path: this.toRel(abs), before, after: parts.join(to) };
+    }
+
+    async prepareDelete(rel: string): Promise<FileChange> {
+        const abs = this.resolve(rel, "delete_file", "write");
+        const before = await this.readText(abs, rel, "delete_file");
+        if (before === null) throw new Error(`delete_file: not found: ${rel}`);
+        return { path: this.toRel(abs), before, after: null };
+    }
+
+    /** Apply a prepared change, unless the file changed since it was shown. */
+    async apply(change: FileChange): Promise<string> {
+        const abs = this.resolve(change.path, "apply", "write");
+        if ((await this.readText(abs, change.path, "apply")) !== change.before) {
+            throw new Error(`${change.path} changed on disk after this edit was prepared. Read it again and retry.`);
+        }
+        this.writeState(abs, change.after);
+        this.remember(change);
+
+        if (change.after === null) {
+            sessionTracker.incrementFilesDeleted();
+            return `Deleted ${change.path}`;
+        }
+        if (change.before === null) {
+            sessionTracker.incrementFilesCreated();
+            return `Created ${change.path}`;
+        }
+        sessionTracker.incrementFilesModified();
+        return `Updated ${change.path}`;
+    }
+
+    private writeState(abs: string, content: string | null) {
+        if (content === null) {
+            fs.rmSync(abs, { force: true });
+            return;
+        }
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, content, "utf8");
+    }
+
+    // --- Undo ---
+
+    beginTurn() {
+        if (this.checkpoints.at(-1)?.size !== 0) this.checkpoints.push(new Map());
+        if (this.checkpoints.length > MAX_CHECKPOINTS) this.checkpoints.shift();
+    }
+
+    private remember(change: FileChange) {
+        if (this.checkpoints.length === 0) this.checkpoints.push(new Map());
+        const turn = this.checkpoints.at(-1)!;
+        // Keep the state from before the turn's first change to this file
+        const earlier = turn.get(change.path);
+        turn.set(change.path, { before: earlier ? earlier.before : change.before, after: change.after });
+    }
+
+    /** Put back the files from the last turn that changed any. Shell effects are not covered. */
+    async undo(): Promise<{ restored: string[]; skipped: string[] }> {
+        let turn = this.checkpoints.pop();
+        while (turn && turn.size === 0) turn = this.checkpoints.pop();
+
+        const restored: string[] = [];
+        const skipped: string[] = [];
+        for (const [rel, checkpoint] of turn ?? []) {
+            try {
+                const abs = this.resolve(rel, "undo", "write");
+                // Never overwrite an edit made after the agent's
+                if ((await this.readText(abs, rel, "undo")) !== checkpoint.after) {
+                    skipped.push(rel);
+                    continue;
+                }
+                this.writeState(abs, checkpoint.before);
+                restored.push(rel);
+            } catch {
+                skipped.push(rel);
+            }
+        }
+        return { restored, skipped };
+    }
+
+    // --- Shell ---
+
+    async shell(command: string, options: ShellOptions = {}): Promise<string> {
+        sessionTracker.incrementShellCommands();
+        const { output, exitCode, timedOut } = await run(command, undefined, {
+            cwd: this.root,
+            timeoutMs: options.timeoutSeconds ? options.timeoutSeconds * 1000 : undefined,
+            signal: options.signal,
+            onOutput: options.onOutput,
+        });
+        const status = timedOut ? "timed out and was stopped" : `exit code ${exitCode ?? "none (killed)"}`;
+        return `${status}\n${output.trimEnd() || "(no output)"}`;
+    }
+
+    // --- Skills ---
+
+    private skillRoots(): string[] {
+        const extra = process.env.SKILLS_DIRS?.split(";").map((s) => s.trim()).filter(Boolean) ?? [];
+        return [
+            ...extra,
+            path.join(homedir(), ".cursor/skills-cursor"),
+            path.join(homedir(), ".claude/skills"),
+        ];
+    }
+
+    async listSkills(): Promise<string> {
+        const found: string[] = [];
+        for (const root of this.skillRoots()) {
+            if (!fs.existsSync(root)) continue;
+            found.push(...(await walk(root)).files.filter((f) => f.name === "SKILL.md").map((f) => f.path));
+        }
+        return capped(found.sort(), "(none)");
+    }
+
+    async readSkill(skillPath: string): Promise<string> {
+        const abs = path.resolve(this.root, skillPath);
+        const root = this.skillRoots().find((r) => abs.startsWith(path.resolve(r) + path.sep));
+        if (!root) throw new Error("read_skill: outside skill roots");
         return await Bun.file(abs).text();
     }
 
-    // Workspace-relative paths under a folder: staged changes over the disk
-    private async effectiveFiles(rel: string, op: string): Promise<string[]> {
-        const root = path.resolve(this.config.codebasePath);
-        const abs = this.resolveSafe(rel);
-        const base = this.norm(path.relative(root, abs)).replace(/^\.$/, "");
-        const isUnder = (key: string) => !base || key === base || key.startsWith(base + "/");
+    // --- Obsidian ---
 
-        const stat = fs.statSync(abs, { throwIfNoEntry: false });
-        const onDisk = stat?.isDirectory()
-            ? (await walk(abs)).files.map((f) => this.norm(path.relative(root, f.path)))
-            : stat?.isFile() ? [base] : [];
-        const staged = [...this.overlay.keys()].filter(isUnder);
-        if (!stat && staged.length === 0) throw new Error(`${op}: not found: ${rel}`);
-
-        return [...new Set([...onDisk, ...staged])]
-            .filter((key) => !this.deleted.has(key))
-            .filter((key) => !isExcluded(key, "read", this.config.excludePatterns))
-            .sort();
+    static obsidianVault(): string | null {
+        const vault = process.env.OBSIDIAN_VAULT || "/Users/adityatrivedi/Desktop/Obsidian/Adi's Doom";
+        return fs.existsSync(vault) ? vault : null;
     }
 
-    // Read File
-    async readFile(rel: string) {
-        return this.runWithActivity(
-            `📖 Reading ${rel}`,
-            async () => {
-                this.assertNotExcluded(rel, "read_file");
-
-                const text = await this.getEffectiveText(rel);
-                if (text === undefined) {
-                    throw new Error(`read_file: not found or not a file: ${rel}`);
-                }
-                if (Buffer.byteLength(text) > 250_000) {
-                    throw new Error(`File too large: ${rel}`);
-                }
-
-                this.tracker.log({
-                    type: "code_analysis",
-                    path: this.norm(rel),
-                    details: {
-                        after: text,
-                        toolName: "read_file",
-                    },
-                    status: "executed",
-                });
-
-                sessionTracker.incrementFilesRead();
-                return text;
-            }
-        );
+    private vault(): string {
+        const vault = ToolExecutor.obsidianVault();
+        if (!vault) throw new Error("Obsidian vault not found. Set OBSIDIAN_VAULT.");
+        return vault;
     }
 
-    // Create File
-    createFile(rel: string, content: string): string {
-        return this.runWithActivity(
-            `📄 Creating ${rel}`,
-            () => {
-                if (!this.config.tools.allowFileCreation) {
-                    throw new Error("File Creation Disabled");
-                }
-
-                this.assertNotExcluded(rel, "create_file", "write");
-
-                sessionTracker.incrementFilesCreated();
-
-
-                const key = this.norm(rel);
-                const abs = this.resolveSafe(rel);
-                if (fs.existsSync(abs) && !this.deleted.has(key)) {
-                    throw new Error(`create_file: already exists: ${rel}`);
-                }
-                this.deleted.delete(key);
-                this.overlay.set(key, content);
-
-                this.tracker.log({
-                    type: "file_create",
-                    path: key,
-                    details: { after: content },
-                    status: "pending",
-                });
-                return `Staged new file: ${key}`;
-            },
-        );
+    async searchObsidian(query: string, signal?: AbortSignal): Promise<string> {
+        // No shell, so nothing in `query` can run as a command
+        const args = ["-rni", "--exclude-dir=.obsidian", "-e", query, "."];
+        const { output } = await run("grep", args, { cwd: this.vault(), signal });
+        return output.slice(0, 5000) || "(no matches)";
     }
 
-    // Modify File
-    async modifyFile(rel: string, content: string): Promise<string> {
-        return this.runWithActivity(
-            `✏️ Modifying ${rel}`,
-            async () => {
-                if (!this.config.tools.allowFileModification) {
-                    throw new Error("File modification disabled");
-                }
-
-                this.assertNotExcluded(rel, "modify_file", "write");
-
-                sessionTracker.incrementFilesModified();
-
-                const before = await this.getEffectiveText(rel);
-                if (before === undefined) {
-                    throw new Error(`modify_file: file not found: ${rel}`);
-                }
-                const key = this.norm(rel);
-                this.overlay.set(key, content);
-                this.tracker.log({
-                    type: "file_modify",
-                    path: key,
-                    details: { before, after: content },
-                    status: "pending",
-                });
-                return `Staged updated: ${key}`;
-            });
-    }
-
-    // Delete File
-    async deleteFile(rel: string): Promise<string> {
-        return this.runWithActivity(
-            `🗑️ Deleting ${rel}`,
-            async () => {
-                if (!this.config.tools.allowFileModification) {
-                    throw new Error("File Deletion Disabled");
-                }
-                this.assertNotExcluded(rel, "delete_file", "write");
-                sessionTracker.incrementFilesDeleted();
-
-                const before = await this.getEffectiveText(rel);
-                if (before === undefined) {
-                    throw new Error(`delete_file: file not found: ${rel}`);
-                }
-                const key = this.norm(rel);
-                this.overlay.delete(key);
-                this.deleted.add(key);
-                this.tracker.log({
-                    type: "file_delete",
-                    path: key,
-                    details: { before },
-                    status: "pending",
-                });
-                return `Staged delete : ${key}`;
-            });
-    }
-
-    // Create Directory
-    createFolder(rel: string): string {
-        return this.runWithActivity(
-            `📁 Creating ${rel}`,
-            () => {
-                if (!this.config.tools.allowFolderCreation)
-                    throw new Error("Folder creation disabled");
-                this.assertNotExcluded(rel, "create_folder", "write");
-                const key = this.norm(rel);
-                this.tracker.log({
-                    type: "folder_create",
-                    path: key,
-                    details: { after: key },
-                    status: "pending",
-                });
-                return `Staged folder: ${key}`;
-            });
-
-    }
-
-    // List Files
-    async listFiles(rel: string, recursive = false): Promise<string> {
-        return this.runWithActivity(
-            `📂 Listing ${rel}`,
-            async () => {
-                this.assertNotExcluded(rel, "list_files");
-
-                const root = path.resolve(this.config.codebasePath);
-                const base = this.norm(path.relative(root, this.resolveSafe(rel)));
-                const entries = new Set<string>();
-                for (const file of await this.effectiveFiles(rel, "list_files")) {
-                    const inside = path.posix.relative(base, file) || path.posix.basename(file);
-                    const slash = inside.indexOf("/");
-                    entries.add(recursive || slash === -1 ? inside : inside.slice(0, slash + 1));
-                }
-                const out = [...entries].sort().join("\n") || "(empty)";
-
-                this.tracker.log({
-                    type: "code_analysis",
-                    path: this.norm(rel),
-                    details: { after: out, toolName: "list_files" },
-                    status: "executed",
-                });
-                return out;
-            },
-        );
-    }
-
-    // Search files
-    async searchFiles(
-        rootRel: string,
-        globPattern: string,
-        contentQuery?: string,
-    ): Promise<string> {
-        return this.runWithActivity(
-            `🔍 Searching ${rootRel}`,
-            async () => {
-                this.assertNotExcluded(rootRel, "search_files");
-
-                const root = path.resolve(this.config.codebasePath);
-                const base = this.norm(path.relative(root, this.resolveSafe(rootRel)));
-                const matches = createGlobMatcher(globPattern);
-                let found = (await this.effectiveFiles(rootRel, "search_files")).filter((file) =>
-                    matches(file, path.posix.relative(base, file)),
-                );
-
-                if (contentQuery) {
-                    const hits: string[] = [];
-                    for (const file of found) {
-                        if (await this.fileContains(file, contentQuery)) hits.push(file);
-                    }
-                    found = hits;
-                }
-
-                const out = found.join("\n") || "(no matches)";
-                this.tracker.log({
-                    type: "code_analysis",
-                    path: this.norm(rootRel),
-                    details: { after: out, toolName: "search_files" },
-                    status: "executed",
-                });
-                return out;
-            },
-        );
-    }
-
-    private async fileContains(rel: string, query: string): Promise<boolean> {
-        try {
-            // The name passed policy; a symlink's target has to pass as well
-            this.assertNotExcluded(rel, "search_files");
-            if (!this.overlay.has(rel) && fs.statSync(this.resolveSafe(rel)).size > 2_000_000) {
-                return false;
-            }
-            return (await this.getEffectiveText(rel))?.includes(query) ?? false;
-        } catch {
-            return false; // unreadable, or a link that leaves the workspace
+    async readObsidian(noteRelPath: string): Promise<string> {
+        const vault = this.vault();
+        for (const candidate of [noteRelPath, `${noteRelPath}.md`]) {
+            const { abs } = resolveInside(vault, candidate);
+            if (fs.statSync(abs, { throwIfNoEntry: false })?.isFile()) return await Bun.file(abs).text();
         }
+        throw new Error(`Note not found: ${noteRelPath}`);
     }
 
-    // Analyse codebase
-    async analyzeCodebase(rootRel: string): Promise<string> {
-        return this.runWithActivity(
-            `📊 Analyzing ${rootRel}`,
-            async () => {
-                await workspace.refresh(path.resolve(this.config.codebasePath));
-                const summary = buildWorkspaceSummary();
+    // --- Memory ---
 
-                const output = [
-                    `Files: ${summary.totalFiles}`,
-                    "",
-                    "Extensions:",
-                    ...summary.extensions.map(([ext, count]) => `${ext}: ${count}`),
-                    "",
-                    "Entry Points:",
-                    ...summary.entryPoints.map((f) => f.path),
-                ].join("\n");
-
-                this.tracker.log({
-                    type: "code_analysis",
-                    path: this.norm(rootRel),
-                    details: { after: output, toolName: "analyze_codebase" },
-                    status: "executed",
-                });
-                return output;
-            },
-        );
-    }
-
-    // QueueShell
-    queueShell(command: string): string {
-        return this.runWithActivity(
-            `💻 Queuing ${command}`,
-            () => {
-                if (!this.config.tools.allowShellExecution)
-                    throw new Error("Shell execution disabled");
-
-                sessionTracker.incrementShellCommands();
-
-                this.tracker.log({
-                    type: "tool_execute",
-                    path: "shell",
-                    details: { command, toolName: "execute_shell" },
-                    status: "pending",
-                });
-                return `Shell queued: ${command}`;
-            });
-    }
-
-    // SKILL Directories
-    skillRoots(): string[] {
-        return this.runWithActivity(
-            `🧠 Loading skills`,
-            () => {
-                const extra =
-                    process.env.SKILLS_DIRS?.split(/[;]/)
-                        .map((s) => s.trim())
-                        .filter(Boolean) ?? [];
-                return [
-                    ...extra,
-                    path.join(homedir(), ".cursor/skills-cursor"),
-                    path.join(homedir(), ".claude/skills"),
-                ];
-            });
-    }
-
-    // List Skills
-    listSkills(): string {
-        return this.runWithActivity(
-            `🧠 Loading skills`,
-            () => {
-                const lines: string[] = [];
-                for (const root of this.skillRoots()) {
-                    if (!fs.existsSync(root)) continue;
-                    const walk = (dir: string) => {
-                        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-                            const full = path.join(dir, ent.name);
-                            if (ent.isDirectory()) walk(full);
-                            else if (ent.name === "SKILL.md") lines.push(full);
-                        }
-                    };
-                    walk(root);
-                }
-                const out = lines.sort().join("\n");
-                this.tracker.log({
-                    type: "code_analysis",
-                    path: "skills",
-                    details: { after: out || "(none)", toolName: "list_skills" },
-                    status: "executed",
-                });
-                return out || "(none)";
-            }
-        );
-    }
-
-    // Read Skills
-    readSkill(skillPath: string): string {
-        return this.runWithActivity(
-            `🧠 Reading ${skillPath}`,
-            () => {
-                const abs = path.isAbsolute(skillPath)
-                    ? path.normalize(skillPath)
-                    : path.normalize(path.resolve(this.config.codebasePath, skillPath));
-                const allowed = this.skillRoots().some((root) => {
-                    const r = path.resolve(root);
-                    return abs === r || abs.startsWith(r + path.sep);
-                });
-                if (!allowed) throw new Error("read_skill: outside skill roots");
-                const text = fs.readFileSync(abs, "utf8");
-                this.tracker.log({
-                    type: "code_analysis",
-                    path: abs,
-                    details: { after: text, toolName: "read_skill" },
-                    status: "executed",
-                });
-                return text;
-            }
-        );
-    }
-
-    // Apply approved actions. Each one is then marked executed or failed, so a
-    // later turn that shares this tracker cannot apply it a second time.
-    applyApprovedFromTracker(): { errors: string[] } {
-        const errors: string[] = [];
-        const approved = this.tracker.getActions().filter((a) => a.status === "approved");
-
-        const run = (actions: ActionLog[], fn: () => void) => {
-            try {
-                fn();
-                for (const a of actions) this.tracker.updateStatus(a.id, "executed");
-            } catch (e) {
-                errors.push(e instanceof Error ? e.message : String(e));
-                for (const a of actions) this.tracker.updateStatus(a.id, "failed");
-            }
-        };
-
-        for (const a of approved.filter((x) => x.type === "folder_create")) {
-            run([a], () => fs.mkdirSync(this.resolveSafe(a.path), { recursive: true }));
-        }
-
-        // The tracker is append-only, so the last action for a path wins
-        const byPath = new Map<string, ActionLog[]>();
-        for (const a of approved) {
-            if (a.type !== "file_create" && a.type !== "file_modify" && a.type !== "file_delete") continue;
-            const key = this.norm(a.path);
-            byPath.set(key, [...(byPath.get(key) ?? []), a]);
-        }
-        for (const [p, actions] of byPath) {
-            run(actions, () => {
-                const last = actions[actions.length - 1]!;
-                const target = this.resolveSafe(p);
-                if (last.type === "file_delete") {
-                    fs.rmSync(target, { force: true });
-                    return;
-                }
-                fs.mkdirSync(path.dirname(target), { recursive: true });
-                fs.writeFileSync(target, last.details.after ?? "", "utf8");
-            });
-        }
-
-        for (const a of approved.filter((x) => x.type === "tool_execute")) {
-            const cmd = a.details.command;
-            if (!cmd) continue;
-            run([a], () => {
-                const r = spawnSync(cmd, {
-                    shell: true,
-                    cwd: this.config.codebasePath,
-                    encoding: "utf8",
-                    maxBuffer: 16 * 1024 * 1024,
-                });
-                if (r.error) throw new Error(`shell failed: ${cmd}: ${r.error.message}`);
-                if (r.status !== 0) {
-                    throw new Error(`shell exit ${r.status ?? r.signal}: ${cmd}`);
-                }
-            });
-        }
-
-        return { errors };
-    }
-
-    // --- New Agent Skills ---
-
-    // Run Tests
-    runTests(target: string = ""): string {
-        return this.runWithActivity(
-            `🧪 Running Tests`,
-            () => {
-                // No shell, so nothing in `target` can run as a command. A leading
-                // dash would be read as an option, and --preload can run any file.
-                if (target.startsWith("-")) {
-                    throw new Error(`run_tests: not a test path: ${target}`);
-                }
-                if (target) this.assertNotExcluded(target, "run_tests");
-
-                sessionTracker.incrementShellCommands();
-                const bunPath = process.env.BUN_PATH || `${homedir()}/.bun/bin/bun`;
-                const r = spawnSync(bunPath, target ? ["test", target] : ["test"], {
-                    cwd: this.config.codebasePath,
-                    encoding: "utf8",
-                    maxBuffer: 16 * 1024 * 1024,
-                });
-                if (r.error) throw new Error(`run_tests: ${r.error.message}`);
-                const output = (r.stdout || "") + "\n" + (r.stderr || "");
-                this.tracker.log({
-                    type: "code_analysis",
-                    path: target || "project",
-                    details: { after: output, toolName: "run_tests" },
-                    status: "executed",
-                });
-                return output || "(no output)";
-            }
-        );
-    }
-
-    // Search Obsidian
-    searchObsidian(query: string): string {
-        return this.runWithActivity(
-            `📓 Searching Obsidian`,
-            () => {
-                const vaultPath = process.env.OBSIDIAN_VAULT || "/Users/adityatrivedi/Desktop/Obsidian/Adi's Doom";
-                if (!fs.existsSync(vaultPath)) {
-                    throw new Error(`Obsidian vault not found at: ${vaultPath}`);
-                }
-                // Use grep to search inside the vault
-                // No shell, so nothing in `query` can run as a command
-                const r = spawnSync("grep", ["-rni", "-e", query, "."], {
-                    cwd: vaultPath,
-                    encoding: "utf8",
-                    maxBuffer: 16 * 1024 * 1024,
-                });
-
-                const output = r.stdout ? r.stdout.slice(0, 5000) : "(no matches)";
-
-                this.tracker.log({
-                    type: "code_analysis",
-                    path: "obsidian",
-                    details: { after: output, toolName: "search_obsidian" },
-                    status: "executed",
-                });
-                return output;
-            }
-        );
-    }
-
-    // Read Obsidian Note
-    readObsidian(noteRelPath: string): string {
-        return this.runWithActivity(
-            `📓 Reading Note`,
-            () => {
-                const vaultPath = process.env.OBSIDIAN_VAULT || "/Users/adityatrivedi/Desktop/Obsidian/Adi's Doom";
-                let absPath = path.resolve(vaultPath, noteRelPath);
-
-                // Allow reading .md implicitly if not specified
-                if (!fs.existsSync(absPath) && fs.existsSync(absPath + ".md")) {
-                    absPath += ".md";
-                }
-
-                if (!fs.existsSync(absPath)) {
-                    throw new Error(`Note not found: ${noteRelPath}`);
-                }
-
-                // Security check to ensure it doesn't escape the vault
-                if (!absPath.startsWith(path.resolve(vaultPath))) {
-                    throw new Error("Cannot access files outside the Obsidian vault.");
-                }
-
-                const content = fs.readFileSync(absPath, "utf8");
-                this.tracker.log({
-                    type: "code_analysis",
-                    path: absPath,
-                    details: { after: content, toolName: "read_obsidian" },
-                    status: "executed",
-                });
-                return content;
-            }
-        );
-    }
-
-    // Search Memory
     searchMemory(query: string): string {
-        return this.runWithActivity(
-            `🧠 Searching Memory`,
-            () => {
-                const results = memory.search(query);
-                if (results.length === 0) return "(no matching memories found)";
-                
-                const out = results.map(m => `• ${m.text}`).join("\n");
-                this.tracker.log({
-                    type: "tool_execute",
-                    path: "memory",
-                    details: { after: out, toolName: "search_memory" },
-                    status: "executed",
-                });
-                return out;
-            }
-        );
+        return memory.search(query).map((m) => `• ${m.text}`).join("\n") || "(no matching memories found)";
     }
 
-    // Save Memory
     saveMemory(text: string): string {
-        return this.runWithActivity(
-            `🧠 Saving Memory`,
-            () => {
-                memory.remember({
-                    type: "preference",
-                    text
-                });
-                this.tracker.log({
-                    type: "tool_execute",
-                    path: "memory",
-                    details: { after: `Saved: ${text}`, toolName: "save_memory" },
-                    status: "executed",
-                });
-                return `Memory saved: ${text}`;
-            }
-        );
+        memory.remember({ type: "preference", text });
+        return `Memory saved: ${text}`;
     }
-
-    // Clear Staging 
-    clearStaging(): void {
-        this.overlay.clear()
-        this.deleted.clear()
-    }
-
 }
