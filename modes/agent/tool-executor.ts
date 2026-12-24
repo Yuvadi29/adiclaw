@@ -7,30 +7,10 @@ import { ActionTracker } from "./action-tracker";
 import { activityEvents } from "./activity-events";
 import { sessionTracker } from "../../ai/session/session-tracker";
 import { workspace } from "../../workspace";
+import { createGlobMatcher, walk } from "../../workspace/workspace";
+import { isExcluded, resolveInside, type AccessKind } from "../../workspace/policy";
 import { buildWorkspaceSummary } from "../../workspace/summary";
 import { memory } from "../../memory";
-
-// Set of files which the tool executor should support
-const TEXT_EXT = new Set([
-    '.ts',
-    '.tsx',
-    '.js',
-    '.jsx',
-    '.md',
-    '.yaml',
-    '.html',
-    '.css',
-    '.py',
-    '.sh',
-    '.lock',
-    '.cjs',
-    '.mdx',
-    '.yml',
-    '.toml',
-    '.txt',
-    '.mermaid'
-]);
-
 
 export class ToolExecutor {
     private overlay = new Map<string, string>();
@@ -105,76 +85,52 @@ export class ToolExecutor {
     }
 
     private resolveSafe(rel: string): string {
-        const abs = path.resolve(this.config.codebasePath, rel);
-        const root = path.resolve(this.config.codebasePath);
-        const relCheck = path.relative(root, abs);
-        if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
-            throw new Error(`Path escapes workspace: ${rel}`);
-        }
-        return abs;
+        return resolveInside(this.config.codebasePath, rel).abs;
     }
 
-    // Exclude some files when executing the tool. Acting like a security layer   
-    private excluded(relPath: string): boolean {
-        // const norm = this.norm(relPath);
-        // const segments = norm.split('/');
-        // const base = segments[segments.length - 1] ?? '';
-
-        // for (const pat of this.config.excludePatterns) {
-        //     if (pat === "*.log" && base.endsWith(".log")) return true;
-        //     if (pat === ".env" && base.startsWith(".env")) return true;
-        //     if (pat.includes("*")) continue;
-        //     if (segments.includes(pat) || norm === pat || norm.startsWith(`${pat}/`))
-        //         return true;
-        // }
-        // return false;
-        const normalized = relPath.replace(/\\/g, "/");
-
-        // Allow selected git metadata
-        if (normalized.startsWith(".git/")) {
-            const allowed = [
-                ".git/config",
-                ".git/HEAD",
-                ".git/FETCH_HEAD",
-                ".git/ORIG_HEAD",
-            ];
-            return !allowed.some(file => normalized === file);
-        }
-
-        return this.config.excludePatterns.some(pattern => {
-            if (pattern.includes("*")) {
-                const regex = new RegExp(
-                    "^" +
-                    pattern
-                        .replace(/\./g, "\\.")
-                        .replace(/\*\*/g, ".*")
-                        .replace(/\*/g, "[^/]*") + "$"
-                );
-                return regex.test(normalized)
-            }
-            return normalized.startsWith(pattern);
-        })
-    };
-
-    // Make sure the file is not excluded
-    private assertNotExcluded(rel: string, op: string): void {
-        if (this.excluded(rel)) {
+    // Security layer: checks the path as written and the file it really points to
+    private assertNotExcluded(rel: string, op: string, kind: AccessKind = "read"): void {
+        const { abs, realRel } = resolveInside(this.config.codebasePath, rel);
+        const asWritten = path.relative(path.resolve(this.config.codebasePath), abs);
+        if (
+            isExcluded(asWritten, kind, this.config.excludePatterns) ||
+            isExcluded(realRel, kind, this.config.excludePatterns)
+        ) {
             throw new Error(`${op}: path is excluded by policy: ${rel}`);
         }
-    };
+    }
 
-    // Get the effective text of a file.
+    // Text of a file as the agent should see it: staged changes over the disk
     async getEffectiveText(rel: string): Promise<string | undefined> {
         const key = this.norm(rel);
         if (this.deleted.has(key)) return undefined;
         if (this.overlay.has(key)) return this.overlay.get(key);
+
         const abs = this.resolveSafe(rel);
+        const stat = fs.statSync(abs, { throwIfNoEntry: false });
+        if (!stat?.isFile()) return undefined;
+        return await Bun.file(abs).text();
+    }
 
-        const file = workspace.get(abs);
-        if (!file) return undefined;
+    // Workspace-relative paths under a folder: staged changes over the disk
+    private async effectiveFiles(rel: string, op: string): Promise<string[]> {
+        const root = path.resolve(this.config.codebasePath);
+        const abs = this.resolveSafe(rel);
+        const base = this.norm(path.relative(root, abs)).replace(/^\.$/, "");
+        const isUnder = (key: string) => !base || key === base || key.startsWith(base + "/");
 
-        return await workspace.read(abs);
-    };
+        const stat = fs.statSync(abs, { throwIfNoEntry: false });
+        const onDisk = stat?.isDirectory()
+            ? (await walk(abs)).files.map((f) => this.norm(path.relative(root, f.path)))
+            : stat?.isFile() ? [base] : [];
+        const staged = [...this.overlay.keys()].filter(isUnder);
+        if (!stat && staged.length === 0) throw new Error(`${op}: not found: ${rel}`);
+
+        return [...new Set([...onDisk, ...staged])]
+            .filter((key) => !this.deleted.has(key))
+            .filter((key) => !isExcluded(key, "read", this.config.excludePatterns))
+            .sort();
+    }
 
     // Read File
     async readFile(rel: string) {
@@ -183,21 +139,13 @@ export class ToolExecutor {
             async () => {
                 this.assertNotExcluded(rel, "read_file");
 
-                sessionTracker.incrementFilesRead();
-
-                const abs = this.resolveSafe(rel);
-
-                const file = workspace.get(abs);
-                if (!file) {
+                const text = await this.getEffectiveText(rel);
+                if (text === undefined) {
                     throw new Error(`read_file: not found or not a file: ${rel}`);
                 }
-
-                if (file.size > 250_000) {
+                if (Buffer.byteLength(text) > 250_000) {
                     throw new Error(`File too large: ${rel}`);
                 }
-
-                // const text = fs.readFileSync(abs, "utf8");
-                const text = await workspace.read(abs);
 
                 this.tracker.log({
                     type: "code_analysis",
@@ -224,7 +172,7 @@ export class ToolExecutor {
                     throw new Error("File Creation Disabled");
                 }
 
-                this.assertNotExcluded(rel, "create_file");
+                this.assertNotExcluded(rel, "create_file", "write");
 
                 sessionTracker.incrementFilesCreated();
 
@@ -237,14 +185,6 @@ export class ToolExecutor {
                 this.deleted.delete(key);
                 this.overlay.set(key, content);
 
-                workspace.add({
-                    path: abs,
-                    name: path.basename(abs),
-                    extension: path.extname(abs),
-                    size: Buffer.byteLength(content),
-                    modified: Date.now(),
-                });
-                workspace.update(abs, content);
                 this.tracker.log({
                     type: "file_create",
                     path: key,
@@ -265,7 +205,7 @@ export class ToolExecutor {
                     throw new Error("File modification disabled");
                 }
 
-                this.assertNotExcluded(rel, "modify_file");
+                this.assertNotExcluded(rel, "modify_file", "write");
 
                 sessionTracker.incrementFilesModified();
 
@@ -274,9 +214,7 @@ export class ToolExecutor {
                     throw new Error(`modify_file: file not found: ${rel}`);
                 }
                 const key = this.norm(rel);
-                const abs = this.resolveSafe(rel);
                 this.overlay.set(key, content);
-                workspace.update(abs, content);
                 this.tracker.log({
                     type: "file_modify",
                     path: key,
@@ -295,7 +233,7 @@ export class ToolExecutor {
                 if (!this.config.tools.allowFileModification) {
                     throw new Error("File Deletion Disabled");
                 }
-                this.assertNotExcluded(rel, "delete_file");
+                this.assertNotExcluded(rel, "delete_file", "write");
                 sessionTracker.incrementFilesDeleted();
 
                 const before = await this.getEffectiveText(rel);
@@ -303,10 +241,8 @@ export class ToolExecutor {
                     throw new Error(`delete_file: file not found: ${rel}`);
                 }
                 const key = this.norm(rel);
-                const abs = this.resolveSafe(rel);
                 this.overlay.delete(key);
                 this.deleted.add(key);
-                workspace.remove(abs);
                 this.tracker.log({
                     type: "file_delete",
                     path: key,
@@ -324,7 +260,7 @@ export class ToolExecutor {
             () => {
                 if (!this.config.tools.allowFolderCreation)
                     throw new Error("Folder creation disabled");
-                this.assertNotExcluded(rel, "create_folder");
+                this.assertNotExcluded(rel, "create_folder", "write");
                 const key = this.norm(rel);
                 this.tracker.log({
                     type: "folder_create",
@@ -337,274 +273,111 @@ export class ToolExecutor {
 
     }
 
-    //List Files
-    // listFiles(rel: string, recursive: boolean = false): string {
-    //     return this.runWithActivity(
-    //         `📂 Listing ${rel}`,
-    //         () => {
-    //             this.assertNotExcluded(rel, "list_files");
-    //             const abs = this.resolveSafe(rel);
-    //             if (!fs.existsSync(abs)) throw new Error(`list_files: not found: ${rel}`);
-
-    //             const lines: string[] = [];
-    //             const walk = (dir: string, prefix: string) => {
-    //                 const entries = fs.readdirSync(dir, { withFileTypes: true });
-    //                 for (const ent of entries) {
-    //                     const full = path.join(dir, ent.name);
-    //                     const relP = path.relative(this.config.codebasePath, full);
-    //                     if (this.excluded(relP)) continue;
-    //                     if (ent.isDirectory()) {
-    //                         lines.push(`${prefix}${ent.name}/`);
-    //                         if (recursive) walk(full, `${prefix}${ent.name}/`);
-    //                     } else {
-    //                         lines.push(`${prefix}${ent.name}`);
-    //                     }
-    //                 }
-    //             };
-    //             if (fs.statSync(abs).isDirectory()) walk(abs, "");
-    //             else lines.push(path.relative(this.config.codebasePath, abs));
-
-    //             const out = lines.sort().join("\n");
-    //             this.tracker.log({
-    //                 type: "code_analysis",
-    //                 path: this.norm(rel),
-    //                 details: { after: out, toolName: "list_files" },
-    //                 status: "executed",
-    //             });
-    //             return out || "(empty)";
-    //         }
-    //     );
-    // }
-    listFiles(rel: string, recursive = false): string {
+    // List Files
+    async listFiles(rel: string, recursive = false): Promise<string> {
         return this.runWithActivity(
             `📂 Listing ${rel}`,
-            () => {
+            async () => {
                 this.assertNotExcluded(rel, "list_files");
 
-                const abs = this.resolveSafe(rel);
-
-                const files = workspace.listUnder(abs);
-
-                let lines: string[];
-                if (recursive) {
-                    lines = files.map(file => path.relative(abs, file.path));
-                } else {
-                    const uniqueEntries = new Set<string>();
-                    for (const file of files) {
-                        const rel = path.relative(abs, file.path);
-                        if (rel === '') continue;
-
-                        const firstSep = rel.indexOf(path.sep);
-                        if (firstSep === -1) {
-                            uniqueEntries.add(rel);
-                        } else {
-                            const dirName = rel.slice(0, firstSep);
-                            uniqueEntries.add(dirName + '/');
-                        }
-                    }
-                    lines = [...uniqueEntries];
+                const root = path.resolve(this.config.codebasePath);
+                const base = this.norm(path.relative(root, this.resolveSafe(rel)));
+                const entries = new Set<string>();
+                for (const file of await this.effectiveFiles(rel, "list_files")) {
+                    const inside = path.posix.relative(base, file) || path.posix.basename(file);
+                    const slash = inside.indexOf("/");
+                    entries.add(recursive || slash === -1 ? inside : inside.slice(0, slash + 1));
                 }
-
-                lines.sort();
-
-                const out = lines.join("\n");
+                const out = [...entries].sort().join("\n") || "(empty)";
 
                 this.tracker.log({
                     type: "code_analysis",
                     path: this.norm(rel),
-                    details: {
-                        after: out || "(empty)",
-                        toolName: "list_files",
-                    },
+                    details: { after: out, toolName: "list_files" },
                     status: "executed",
                 });
-
-                return out || "(empty)";
-            }
+                return out;
+            },
         );
     }
 
     // Search files
-    // searchFiles(
-    //     rootRel: string,
-    //     globPattern: string,
-    //     contentQuery?: string,
-    // ): string {
-    //     return this.runWithActivity(
-    //         `🔍 Searching ${rootRel}`,
-    //         () => {
-    //             this.assertNotExcluded(rootRel, "search_files");
-    //             const rootAbs = this.resolveSafe(rootRel);
-    //             if (!fs.existsSync(rootAbs))
-    //                 throw new Error(`search_files: root not found: ${rootRel}`);
-
-    //             const results: string[] = [];
-    //             const regexFromGlob = (g: string): RegExp => {
-    //                 const escaped = g
-    //                     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    //                     .replace(/\*\*/g, "§§")
-    //                     .replace(/\*/g, "[^/\\\\]*")
-    //                     .replace(/§§/g, ".*")
-    //                     .replace(/\?/g, ".");
-    //                 return new RegExp(`^${escaped}$`, "i");
-    //             };
-    //             const nameRe = regexFromGlob(globPattern.replace(/\\/g, "/"));
-
-    //             const walk = (dir: string) => {
-    //                 for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    //                     const full = path.join(dir, ent.name);
-    //                     const relP = path
-    //                         .relative(this.config.codebasePath, full)
-    //                         .split(path.sep)
-    //                         .join("/");
-    //                     if (this.excluded(relP)) continue;
-    //                     if (ent.isDirectory()) walk(full);
-    //                     else if (nameRe.test(relP) || nameRe.test(ent.name)) {
-    //                         if (contentQuery) {
-    //                             if (!isProbablyTextFile(full)) continue;
-    //                             const text = fs.readFileSync(full, "utf8");
-    //                             if (!text.includes(contentQuery)) continue;
-    //                         }
-    //                         results.push(relP);
-    //                     }
-    //                 }
-    //             };
-
-    //             if (fs.statSync(rootAbs).isDirectory()) walk(rootAbs);
-    //             else {
-    //                 const relP = path
-    //                     .relative(this.config.codebasePath, rootAbs)
-    //                     .split(path.sep)
-    //                     .join("/");
-    //                 results.push(relP);
-    //             }
-
-    //             const out = [...new Set(results)].sort().join("\n");
-    //             this.tracker.log({
-    //                 type: "code_analysis",
-    //                 path: this.norm(rootRel),
-    //                 details: { after: out || "(no matches)", toolName: "search_files" },
-    //                 status: "executed",
-    //             });
-    //             return out || "(no matches)";
-    //         }
-    //     );
-    // }
     async searchFiles(
         rootRel: string,
         globPattern: string,
         contentQuery?: string,
     ): Promise<string> {
-
         return this.runWithActivity(
             `🔍 Searching ${rootRel}`,
             async () => {
-
                 this.assertNotExcluded(rootRel, "search_files");
 
-                const root = this.resolveSafe(rootRel);
-
-                const matches = await workspace.search(
-                    globPattern,
-                    contentQuery,
-                    root
+                const root = path.resolve(this.config.codebasePath);
+                const base = this.norm(path.relative(root, this.resolveSafe(rootRel)));
+                const matches = createGlobMatcher(globPattern);
+                let found = (await this.effectiveFiles(rootRel, "search_files")).filter((file) =>
+                    matches(file, path.posix.relative(base, file)),
                 );
 
-                const out = matches
-                    .map(f => path.relative(
-                        this.config.codebasePath,
-                        f.path
-                    ))
-                    .sort()
-                    .join("\n");
+                if (contentQuery) {
+                    const hits: string[] = [];
+                    for (const file of found) {
+                        if (await this.fileContains(file, contentQuery)) hits.push(file);
+                    }
+                    found = hits;
+                }
 
+                const out = found.join("\n") || "(no matches)";
                 this.tracker.log({
                     type: "code_analysis",
                     path: this.norm(rootRel),
-                    details: {
-                        after: out || "(no matches)",
-                        toolName: "search_files",
-                    },
+                    details: { after: out, toolName: "search_files" },
                     status: "executed",
                 });
-
-                return out || "(no matches)";
-
-            }
+                return out;
+            },
         );
     }
 
-    //Analyse Codebase
-    // analyzeCodebase(rootRel: string): string {
-    //     return this.runWithActivity(
-    //         `📊 Analyzing ${rootRel}`,
-    //         () => {
-    //             const rootAbs = this.resolveSafe(rootRel);
-    //             if (!fs.existsSync(rootAbs))
-    //                 throw new Error(`analyze_codebase: not found: ${rootRel}`);
+    private async fileContains(rel: string, query: string): Promise<boolean> {
+        try {
+            // The name passed policy; a symlink's target has to pass as well
+            this.assertNotExcluded(rel, "search_files");
+            if (!this.overlay.has(rel) && fs.statSync(this.resolveSafe(rel)).size > 2_000_000) {
+                return false;
+            }
+            return (await this.getEffectiveText(rel))?.includes(query) ?? false;
+        } catch {
+            return false; // unreadable, or a link that leaves the workspace
+        }
+    }
 
-    //             let files = 0;
-    //             let dirs = 0;
-    //             const walk = (dir: string) => {
-    //                 for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    //                     const full = path.join(dir, ent.name);
-    //                     const relP = path.relative(this.config.codebasePath, full);
-    //                     if (this.excluded(relP)) continue;
-    //                     if (ent.isDirectory()) {
-    //                         dirs++;
-    //                         walk(full);
-    //                     } else {
-    //                         files++;
-    //                     }
-    //                 }
-    //             };
-    //             if (fs.statSync(rootAbs).isDirectory()) walk(rootAbs);
-    //             else files = 1;
-
-    //             const summary = `Files: ${files} | Directories: ${dirs}`;
-    //             this.tracker.log({
-    //                 type: "code_analysis",
-    //                 path: this.norm(rootRel),
-    //                 details: { after: summary, toolName: "analyze_codebase" },
-    //                 status: "executed",
-    //             });
-    //             return summary;
-    //         }
-    //     );
-    // }
-
-    analyzeCodebase(rootRel: string): string {
+    // Analyse codebase
+    async analyzeCodebase(rootRel: string): Promise<string> {
         return this.runWithActivity(
             `📊 Analyzing ${rootRel}`,
-            () => {
-
+            async () => {
+                await workspace.refresh(path.resolve(this.config.codebasePath));
                 const summary = buildWorkspaceSummary();
 
                 const output = [
                     `Files: ${summary.totalFiles}`,
                     "",
                     "Extensions:",
-                    ...summary.extensions.map(
-                        ([ext, count]) => `${ext}: ${count}`
-                    ),
+                    ...summary.extensions.map(([ext, count]) => `${ext}: ${count}`),
                     "",
                     "Entry Points:",
-                    ...summary.entryPoints.map(f => f.path)
+                    ...summary.entryPoints.map((f) => f.path),
                 ].join("\n");
 
                 this.tracker.log({
                     type: "code_analysis",
                     path: this.norm(rootRel),
-                    details: {
-                        after: output,
-                        toolName: "analyze_codebase",
-                    },
+                    details: { after: output, toolName: "analyze_codebase" },
                     status: "executed",
                 });
-
                 return output;
-
-            }
+            },
         );
     }
 
@@ -699,60 +472,61 @@ export class ToolExecutor {
         );
     }
 
+    // Apply approved actions. Each one is then marked executed or failed, so a
+    // later turn that shares this tracker cannot apply it a second time.
     applyApprovedFromTracker(): { errors: string[] } {
         const errors: string[] = [];
-        const all = [...this.tracker.getActions()];
+        const approved = this.tracker.getActions().filter((a) => a.status === "approved");
 
-        for (const a of all.filter(
-            (x) => x.type === "folder_create" && x.status === "approved",
-        )) {
+        const run = (actions: ActionLog[], fn: () => void) => {
             try {
-                fs.mkdirSync(this.resolveSafe(a.path), { recursive: true });
+                fn();
+                for (const a of actions) this.tracker.updateStatus(a.id, "executed");
             } catch (e) {
-                errors.push(String(e));
+                errors.push(e instanceof Error ? e.message : String(e));
+                for (const a of actions) this.tracker.updateStatus(a.id, "failed");
             }
+        };
+
+        for (const a of approved.filter((x) => x.type === "folder_create")) {
+            run([a], () => fs.mkdirSync(this.resolveSafe(a.path), { recursive: true }));
         }
 
-        const fileOps = all
-            .filter(
-                (a) =>
-                    (a.type === "file_create" ||
-                        a.type === "file_modify" ||
-                        a.type === "file_delete") &&
-                    a.status === "approved",
-            )
-            .sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
-
-        const lastByPath = new Map<string, ActionLog>();
-        for (const a of fileOps) lastByPath.set(this.norm(a.path), a);
-
-        for (const [p, a] of lastByPath) {
-            try {
-                if (a.type === "file_delete")
-                    fs.rmSync(this.resolveSafe(p), { force: true });
-                else {
-                    const target = this.resolveSafe(p);
-                    fs.mkdirSync(path.dirname(target), { recursive: true });
-                    fs.writeFileSync(target, a.details.after ?? "", "utf8");
+        // The tracker is append-only, so the last action for a path wins
+        const byPath = new Map<string, ActionLog[]>();
+        for (const a of approved) {
+            if (a.type !== "file_create" && a.type !== "file_modify" && a.type !== "file_delete") continue;
+            const key = this.norm(a.path);
+            byPath.set(key, [...(byPath.get(key) ?? []), a]);
+        }
+        for (const [p, actions] of byPath) {
+            run(actions, () => {
+                const last = actions[actions.length - 1]!;
+                const target = this.resolveSafe(p);
+                if (last.type === "file_delete") {
+                    fs.rmSync(target, { force: true });
+                    return;
                 }
-            } catch (e) {
-                errors.push(String(e));
-            }
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                fs.writeFileSync(target, last.details.after ?? "", "utf8");
+            });
         }
 
-        for (const a of all.filter(
-            (x) => x.type === "tool_execute" && x.status === "approved",
-        )) {
+        for (const a of approved.filter((x) => x.type === "tool_execute")) {
             const cmd = a.details.command;
             if (!cmd) continue;
-            const r = spawnSync(cmd, {
-                shell: true,
-                cwd: this.config.codebasePath,
-                encoding: "utf8",
-                maxBuffer: 16 * 1024 * 1024,
+            run([a], () => {
+                const r = spawnSync(cmd, {
+                    shell: true,
+                    cwd: this.config.codebasePath,
+                    encoding: "utf8",
+                    maxBuffer: 16 * 1024 * 1024,
+                });
+                if (r.error) throw new Error(`shell failed: ${cmd}: ${r.error.message}`);
+                if (r.status !== 0) {
+                    throw new Error(`shell exit ${r.status ?? r.signal}: ${cmd}`);
+                }
             });
-            if (r.status && r.status !== 0)
-                errors.push(`shell exit ${r.status}: ${cmd}`);
         }
 
         return { errors };
@@ -765,15 +539,21 @@ export class ToolExecutor {
         return this.runWithActivity(
             `🧪 Running Tests`,
             () => {
+                // No shell, so nothing in `target` can run as a command. A leading
+                // dash would be read as an option, and --preload can run any file.
+                if (target.startsWith("-")) {
+                    throw new Error(`run_tests: not a test path: ${target}`);
+                }
+                if (target) this.assertNotExcluded(target, "run_tests");
+
                 sessionTracker.incrementShellCommands();
                 const bunPath = process.env.BUN_PATH || `${homedir()}/.bun/bin/bun`;
-                const cmd = target ? `"${bunPath}" test "${target}"` : `"${bunPath}" test`;
-                const r = spawnSync(cmd, {
-                    shell: true,
+                const r = spawnSync(bunPath, target ? ["test", target] : ["test"], {
                     cwd: this.config.codebasePath,
                     encoding: "utf8",
                     maxBuffer: 16 * 1024 * 1024,
                 });
+                if (r.error) throw new Error(`run_tests: ${r.error.message}`);
                 const output = (r.stdout || "") + "\n" + (r.stderr || "");
                 this.tracker.log({
                     type: "code_analysis",
@@ -796,8 +576,8 @@ export class ToolExecutor {
                     throw new Error(`Obsidian vault not found at: ${vaultPath}`);
                 }
                 // Use grep to search inside the vault
-                const r = spawnSync(`grep -rni "${query.replace(/"/g, '\\"')}" .`, {
-                    shell: true,
+                // No shell, so nothing in `query` can run as a command
+                const r = spawnSync("grep", ["-rni", "-e", query, "."], {
                     cwd: vaultPath,
                     encoding: "utf8",
                     maxBuffer: 16 * 1024 * 1024,

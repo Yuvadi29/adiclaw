@@ -8,6 +8,8 @@ export interface MCPClientConfig {
     command: string;
     args: string[];
     env?: Record<string, string>;
+    /** Tools that only read. Any tool not listed asks for permission. */
+    readOnlyTools?: readonly string[];
 }
 
 export async function createMCPProvider(config: MCPClientConfig): Promise<MCPProvider> {
@@ -35,6 +37,7 @@ export async function createMCPProvider(config: MCPClientConfig): Promise<MCPPro
         description: tool.description || "",
         // Convert MCP JSON schema to AI SDK schema
         schema: jsonSchema(tool.inputSchema as any),
+        readOnly: config.readOnlyTools?.includes(tool.name) ?? false,
         execute: async (input: any) => {
             const result = await client.callTool({
                 name: tool.name,

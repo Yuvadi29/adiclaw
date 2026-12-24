@@ -105,8 +105,9 @@ export async function runApprovalFlow(tracker: ActionTracker): Promise<boolean> 
                 ],
             });
             if (isCancel(opt)) {
-                for (const id of g.actionIds) tracker.updateStatus(id, "rejected", false);
-                continue;
+                // Cancelling the review applies nothing, like Cancel in the first menu
+                for (const a of pending) tracker.updateStatus(a.id, "rejected", false);
+                return false;
             }
             if (opt === "diff") {
                 if (g.patch) console.log('\n' + renderTerminalMarkdown('```diff\n' + g.patch + '\n```\n') + '\n');

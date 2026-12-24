@@ -105,6 +105,42 @@ describe("ContextOptimizer", () => {
   });
 });
 
+describe("ContextOptimizer with AI SDK messages", () => {
+  const optimizer = new ContextOptimizer();
+  const task = "Do this. " + "x".repeat(5000) + " FINAL REQUIREMENT";
+  const toolResult = (output: any) => ({
+    role: "tool",
+    content: [{ type: "tool-result", toolCallId: "1", toolName: "read_file", output }],
+  });
+  const conversation = [
+    { role: "user", content: [{ type: "text", text: task }] },
+    toolResult({ type: "text", value: "y".repeat(20000) }),
+    toolResult({ type: "json", value: { rows: "z".repeat(20000) } }),
+    { role: "assistant", content: [{ type: "text", text: "a".repeat(5000) }] },
+    ...Array.from({ length: 6 }, () => ({ role: "user", content: "next" })),
+  ];
+
+  it("never cuts what the user or the assistant wrote", () => {
+    const { optimizedMessages } = optimizer.optimizeMessages(conversation);
+    expect(optimizedMessages[0]).toEqual(conversation[0]);
+    expect(optimizedMessages[3]).toEqual(conversation[3]);
+  });
+
+  it("shortens old text and JSON tool results", () => {
+    const { optimizedMessages } = optimizer.optimizeMessages(conversation);
+    for (const index of [1, 2]) {
+      const { output } = optimizedMessages[index].content[0];
+      expect(output.type).toBe("text");
+      expect(output.value.length).toBeLessThan(500);
+    }
+  });
+
+  it("changes nothing while the conversation fits the context window", () => {
+    const { optimizedMessages } = optimizer.optimizeMessages(conversation, "", { maxContextTokens: 100_000 });
+    expect(optimizedMessages).toEqual(conversation);
+  });
+});
+
 describe("ToolSchemaCache", () => {
   it("should serialize and memoize tool schemas", () => {
     const cache = new ToolSchemaCache();

@@ -14,6 +14,8 @@ import { activity, formatToolCallBadge } from "../../tui/activity";
 import { activityEvents } from "./activity-events";
 import { sessionTracker } from "../../ai/session/session-tracker";
 import { getAITools } from "../../mcp";
+import { guardTools } from "./permissions";
+import { describeError, runTurn } from "../run-turn";
 import { buildSystemPrompt } from "../../context/prompt-builder";
 import { extractFileMentions } from "../../input/file-mentions";
 import { buildFileContents } from "../../input/build-file-contents";
@@ -152,11 +154,12 @@ export async function runAgentMode(initialGoal?: string) {
 
     const hasWeb = !!process.env.FIRECRAWL_API_KEY;
     // This is where we will be creating the tools that the agent can use
-    const tools = {
+    // MCP tools come first so that none of them can replace a built-in tool
+    const tools = guardTools({
+        ...getAITools(),
         ...createAgentTools(executor, taskTracker),
         ...(hasWeb ? createWebTools(tracker) : {}),
-        ...getAITools(),
-    };
+    });
 
     // Create the tool loop
   const agent = new ToolLoopAgent({
@@ -176,88 +179,79 @@ export async function runAgentMode(initialGoal?: string) {
     let currentInput = goal.trim();
 
     while (true) {
-        let result;
-
-        try {
-            sessionTracker.startTurn();
-            let currentStep = 1;
-            activity.setStep(currentStep, 40);
-            activity.start("Parsing file mentions...");
-            
-            let finalInput = currentInput;
-            const mentions = extractFileMentions(currentInput);
-            if (mentions.length > 0) {
-                const fileData = await buildFileContents(mentions);
-                if (fileData) {
-                    finalInput = `${currentInput}\n\n${fileData}`;
-                }
+        sessionTracker.startTurn();
+        let currentStep = 1;
+        activity.setStep(currentStep, 40);
+        activity.start("Parsing file mentions...");
+        
+        let finalInput = currentInput;
+        const mentions = extractFileMentions(currentInput);
+        if (mentions.length > 0) {
+            const fileData = await buildFileContents(mentions);
+            if (fileData) {
+                finalInput = `${currentInput}\n\n${fileData}`;
             }
-
-            // Loader
-            activity.start("Thinking...");
-
-            const allToolCalls: { toolName: string; args: any }[] = [];
-
-            const generateOpts: any = {
-                onStepFinish: ({ toolCalls, usage }: any) => {
-                    currentStep++;
-                    activity.setStep(Math.min(currentStep, 40), 40);
-
-                    if (usage) {
-                        const u = usage as any;
-                        sessionTracker.addTokens(
-                            u.promptTokens ?? u.inputTokens ?? 0,
-                            u.completionTokens ?? u.outputTokens ?? 0,
-                        );
-                    }
-                    for (const tc of toolCalls ?? []) {
-                        if (!tc) continue;
-                        sessionTracker.incrementToolCalls();
-                        const args = tc.args ?? tc.input ?? {};
-                        allToolCalls.push({ toolName: tc.toolName, args });
-                        
-                        // Live log to activity feed so user sees progress immediately
-                        activity.logCompletedAction(tc.toolName, args);
-                        activity.update(getToolMessage(tc.toolName, args));
-                    }
-
-                    // Force a refresh of the spinner with updated stats even if no tool was called
-                    if (!toolCalls || toolCalls.length === 0) {
-                        activity.update("Thinking...");
-                    }
-                }
-            };
-
-            if (messages.length > 0) {
-                generateOpts.messages = [...messages, { role: "user", content: [{ type: "text", text: finalInput }] }];
-            } else {
-                generateOpts.prompt = finalInput;
-            }
-
-            result = await agent.stream(generateOpts);
-
-            const responseText = await result.text;
-            sessionTracker.endTurn();
-            
-            if (activity.isBusy) {
-                activity.stop();
-            }
-
-            if (responseText || allToolCalls.length > 0) {
-                taskTracker.detach();
-            }
-
-            if (responseText) {
-                console.log(renderTerminalMarkdown(responseText));
-            }
-
-        } catch (err) {
-            activity.fail("Agent Failed");
-            activity.stop();
-            throw err;
         }
 
-        messages = (await result.response).messages;
+        // Loader
+        activity.start("Thinking...");
+
+        const allToolCalls: { toolName: string; args: any }[] = [];
+
+        const turn = await runTurn({
+            agent,
+            history: messages,
+            input: finalInput,
+            onStepFinish: ({ toolCalls, usage }: any) => {
+                currentStep++;
+                activity.setStep(Math.min(currentStep, 40), 40);
+
+                if (usage) {
+                    const u = usage as any;
+                    sessionTracker.addTokens(
+                        u.promptTokens ?? u.inputTokens ?? 0,
+                        u.completionTokens ?? u.outputTokens ?? 0,
+                    );
+                }
+                for (const tc of toolCalls ?? []) {
+                    if (!tc) continue;
+                    sessionTracker.incrementToolCalls();
+                    const args = tc.args ?? tc.input ?? {};
+                    allToolCalls.push({ toolName: tc.toolName, args });
+                    
+                    // Live log to activity feed so user sees progress immediately
+                    activity.logCompletedAction(tc.toolName, args);
+                    activity.update(getToolMessage(tc.toolName, args));
+                }
+
+                // Force a refresh of the spinner with updated stats even if no tool was called
+                if (!toolCalls || toolCalls.length === 0) {
+                    activity.update("Thinking...");
+                }
+            },
+        });
+        messages = turn.messages;
+        sessionTracker.endTurn();
+
+        if (activity.isBusy) {
+            activity.stop();
+        }
+
+        if (turn.text || allToolCalls.length > 0) {
+            taskTracker.detach();
+        }
+
+        if (turn.text) {
+            console.log(renderTerminalMarkdown(turn.text));
+        }
+
+        if (turn.error) {
+            console.log(chalk.red(`\n✖ ${describeError(turn.error)}`));
+            console.log(chalk.dim("  The conversation is kept, so you can ask again."));
+            if (tracker.getPendingMutations().length > 0) {
+                console.log(chalk.yellow("  The agent stopped part-way: the staged changes may be incomplete."));
+            }
+        }
 
         // Approval Flow 
         const ok = await runApprovalFlow(tracker);

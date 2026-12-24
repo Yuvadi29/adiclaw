@@ -18,6 +18,11 @@ const openRouter = createOpenRouter({
 
 const ollama = createOllama();
 
+/** Assumed window for cloud models, whose real limit is not looked up. */
+const CLOUD_CONTEXT_TOKENS = 100_000;
+/** Room left for the model's reply. */
+const REPLY_TOKENS = 2_048;
+
 /**
  * Creates an inference-optimized LanguageModel for Vercel AI SDK
  * Integrates transparently into ToolLoopAgent, streamText, and generateText.
@@ -28,11 +33,13 @@ export function createInferenceModel(mode?: InferenceMode): LanguageModel {
   const modelName = session.model || (provider === "ollama" ? "gemma4:latest" : "anthropic/claude-3.5-sonnet");
 
   let baseModel: any;
+  let contextWindow = CLOUD_CONTEXT_TOKENS;
   if (provider === "openrouter") {
     baseModel = openRouter(modelName);
   } else {
     // Ollama with Apple Silicon Metal GPU/CPU acceleration
     const hw = macHardware.getOptionsForMode(mode);
+    contextWindow = hw.num_ctx || 16384;
     baseModel = ollama(modelName, {
       keep_alive: "2h",
       options: {
@@ -63,12 +70,14 @@ export function createInferenceModel(mode?: InferenceMode): LanguageModel {
           );
           promptPrefixCache.checkPrefix(prefixInvariant);
 
-          // Delta compression for long multi-turn sessions (> 6 messages)
+          // Shorten old tool results, but only once the conversation outgrows the window
           if (params.prompt.length > 6) {
             const otherMessages = params.prompt.filter((m: any) => m.role !== "system");
+            const fixedTokens = promptPrefixCache.estimateTokens(systemText + JSON.stringify(params.tools ?? []));
             const optResult = contextOptimizer.optimizeMessages(otherMessages, systemText, {
               maxRecentDetailedTurns: 3,
-              maxToolResultChars: 400,
+              maxToolResultChars: 2000,
+              maxContextTokens: Math.max(0, contextWindow - REPLY_TOKENS - fixedTokens),
             });
 
             const newPrompt: any[] = [];

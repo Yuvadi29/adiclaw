@@ -1,3 +1,5 @@
+import { DEFAULT_EXCLUDE_PATTERNS } from "../../workspace/policy";
+
 export type ActionType =
     | 'file_create'
     | 'file_modify'
@@ -6,7 +8,7 @@ export type ActionType =
     | 'code_analysis'
     | 'tool_execute';
 
-export type ActionStatus = 'pending' | 'executed' | 'approved' | 'rejected';
+export type ActionStatus = 'pending' | 'executed' | 'approved' | 'rejected' | 'failed';
 
 export interface ActionLog {
     id: string;
@@ -40,13 +42,7 @@ export interface AgentConfig {
 export const defaultAgentConfig = (): AgentConfig => ({
     codebasePath: process.cwd(),
     maxFileSizeToRead: 1024 * 1024,
-    excludePatterns: [
-        'node_modules',
-        'dist',
-        '.env',
-        '.next',
-        '*.log',
-    ],
+    excludePatterns: [...DEFAULT_EXCLUDE_PATTERNS],
     tools: {
         allowFileCreation: true,
         allowFileModification: true,

@@ -224,6 +224,17 @@ export class ActivityRenderer {
         this.s.stop(finalMessage ? chalk.green(`✔ ${finalMessage}`) : undefined);
     }
 
+    /** Stop the spinner for a prompt. Call the result to bring it back. */
+    pause(): () => void {
+        if (!this.started) return () => { };
+        this.s.stop();
+        this.started = false;
+        return () => {
+            this.started = true;
+            this.s.start(this.formatDisplayMessage(this.currentActionMessage));
+        };
+    }
+
     setSession(provider: string, model: string) {
         this.provider = provider;
         this.model = model;

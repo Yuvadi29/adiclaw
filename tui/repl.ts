@@ -8,6 +8,8 @@ import { select, isCancel } from "@clack/prompts";
 import { autocomplete } from "@clack/prompts";
 import { loadHistory, appendHistory } from "./history";
 import { workspace } from "../workspace";
+import { activity } from "./activity";
+import { describeError } from "../modes/run-turn";
 import path from "path";
 import { runAskMode } from "../modes/ask/orchestrator";
 import { aiSession } from "../ai/session";
@@ -136,6 +138,7 @@ export async function runREPL() {
 
         if (atIntercepted) {
             const cwd = process.cwd();
+            await workspace.refresh(cwd); // include files created since startup
             const files = workspace.list().map(f => {
                 const rel = path.relative(cwd, f.path);
                 return {
@@ -174,11 +177,17 @@ export async function runREPL() {
         }
 
         // Command executes with full terminal control (rl is dead)
-        const handled = await router.handle(input);
+        // An error ends the command, never the session
+        try {
+            const handled = await router.handle(input);
 
-        if (!handled) {
-            // Not a slash command — treat as a natural-language prompt
-            await runAskMode(input);
+            if (!handled) {
+                // Not a slash command — treat as a natural-language prompt
+                await runAskMode(input);
+            }
+        } catch (error) {
+            activity.stop();
+            console.log(chalk.red(`\n✖ ${describeError(error)}\n`));
         }
     }
 }

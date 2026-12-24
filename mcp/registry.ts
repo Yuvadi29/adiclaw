@@ -1,5 +1,10 @@
 import type { MCPProvider, MCPTool } from "./types";
 
+/** Model providers reject hyphens in tool names, so agents see this form. */
+export function safeToolName(name: string): string {
+    return name.replace(/-/g, "_");
+}
+
 export class MCPRegistry {
     private providers = new Map<string, MCPProvider>();
 
@@ -13,6 +18,12 @@ export class MCPRegistry {
 
     getTools(): MCPTool[] {
         return this.getProviders().flatMap(provider => provider.getTools());
+    }
+
+    /** Whether a tool is known to be read-only. Unknown tools are not. */
+    isReadOnly(name: string): boolean {
+        const named = this.getTools().filter(tool => safeToolName(tool.name) === name);
+        return named.length > 0 && named.every(tool => tool.readOnly === true);
     }
 
     findTool(name: string) {

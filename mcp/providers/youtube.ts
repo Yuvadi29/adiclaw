@@ -729,6 +729,7 @@ export const youtubeMCPProvider: MCPProvider = {
       name: def.name,
       description: def.description,
       schema: def.schema,
+      readOnly: true, // every tool above only fetches or displays data
       execute: def.execute,
     }));
   },

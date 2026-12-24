@@ -17,6 +17,8 @@ import { activity } from "../../tui/activity.ts";
 import { activityEvents } from "../agent/activity-events.ts";
 import { sessionTracker } from "../../ai/session/session-tracker.ts";
 import { getAITools } from "../../mcp/index.ts";
+import { guardTools } from "../agent/permissions.ts";
+import { describeError } from "../run-turn.ts";
 import { buildWorkspaceSummary } from "../../workspace/summary.ts";
 import { buildSystemPrompt } from "../../context/prompt-builder.ts";
 import { extractFileMentions } from "../../input/file-mentions.ts";
@@ -63,6 +65,7 @@ export async function runPlanMode(initialGoal?: string): Promise<void> {
     message: `Execute ${selected.length} step(s)`,
     initialValue: true,
   });
+  if (isCancel(proceed) || !proceed) return;
 
   const config = defaultAgentConfig();
   const summary = buildWorkspaceSummary();
@@ -78,11 +81,12 @@ export async function runPlanMode(initialGoal?: string): Promise<void> {
   })));
 
   const hasWeb = !!process.env.FIRECRAWL_API_KEY;
-  const tools = {
+  // MCP tools come first so that none of them can replace a built-in tool
+  const tools = guardTools({
+    ...getAITools(),
     ...createAgentTools(executor, taskTracker),
     ...(hasWeb ? createWebTools(tracker) : {}),
-    ...getAITools(),
-  };
+  });
 
   // Temporarily detach activity tracker listeners so they don't corrupt the scrolling history
   activityEvents.clear();
@@ -110,22 +114,36 @@ export async function runPlanMode(initialGoal?: string): Promise<void> {
 
     const allToolCalls: any[] = [];
 
-    const r = await agent.generate({
-      prompt: stepPrompt(plan.goal, step),
-      onStepFinish: ({ toolCalls, usage }) => {
-        if (usage) {
-            const u = usage as any;
-            sessionTracker.addTokens(u.promptTokens ?? u.inputTokens ?? 0, u.completionTokens ?? u.outputTokens ?? 0);
+    let r;
+    try {
+      r = await agent.generate({
+        prompt: stepPrompt(plan.goal, step),
+        onStepFinish: ({ toolCalls, usage }) => {
+          if (usage) {
+              const u = usage as any;
+              sessionTracker.addTokens(u.promptTokens ?? u.inputTokens ?? 0, u.completionTokens ?? u.outputTokens ?? 0);
+          }
+          for (const tc of toolCalls ?? []) {
+            const tcAny = tc as any;
+            const args = tcAny.args ?? tcAny.input ?? {};
+            allToolCalls.push(tc);
+            activity.logCompletedAction(tcAny.toolName, args);
+          }
+          activity.update(`🔧 ${step.title}`);
         }
-        for (const tc of toolCalls ?? []) {
-          const tcAny = tc as any;
-          const args = tcAny.args ?? tcAny.input ?? {};
-          allToolCalls.push(tc);
-          activity.logCompletedAction(tcAny.toolName, args);
-        }
-        activity.update(`🔧 ${step.title}`);
+      });
+    } catch (error) {
+      // Later steps build on this one, so stop here but keep what is staged
+      sessionTracker.endTurn();
+      activity.stop();
+      taskTracker.fail(taskId);
+      taskTracker.detach();
+      console.log(chalk.red(`\n✖ ${step.title}: ${describeError(error)}`));
+      if (tracker.getPendingMutations().length > 0) {
+        console.log(chalk.yellow("  The plan stopped part-way: the staged changes may be incomplete."));
       }
-    });
+      break;
+    }
 
     sessionTracker.endTurn();
     activity.stop(`Completed step: ${step.title}`);

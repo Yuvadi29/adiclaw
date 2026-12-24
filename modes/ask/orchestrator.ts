@@ -13,6 +13,8 @@ import { activity, formatToolCallBadge } from "../../tui/activity";
 import { activityEvents } from "../agent/activity-events";
 import { sessionTracker } from "../../ai/session/session-tracker";
 import { getAITools } from "../../mcp";
+import { guardTools } from "../agent/permissions";
+import { describeError, messageText, runTurn } from "../run-turn";
 import { buildWorkspaceSummary } from "../../workspace/summary";
 import { extractFileMentions } from "../../input/file-mentions";
 import { buildFileContents } from "../../input/build-file-contents";
@@ -132,11 +134,12 @@ export async function runAskMode(initialQuestion?: string): Promise<void> {
     const executor = new ToolExecutor(tracker, config);
 
     const hasWeb = !!process.env.FIRECRAWL_API_KEY;
-    const tools = {
+    // MCP tools come first so that none of them can replace a built-in tool
+    const tools = guardTools({
+        ...getAITools({ readOnly: true }),
         ...createAskTools(executor),
         ...(hasWeb ? createWebTools(tracker) : {}),
-        ...getAITools(),
-    };
+    });
 
     const agent = new ToolLoopAgent({
         model: getAgentModel("ask"),
@@ -199,7 +202,10 @@ export async function runAskMode(initialQuestion?: string): Promise<void> {
         activity.start("Thinking...");
         const allToolCalls: { toolName: string; args: any }[] = [];
 
-        const generateOpts: any = {
+        const turn = await runTurn({
+            agent,
+            history: messages,
+            input: finalInput,
             onStepFinish: ({ toolCalls, usage }: any) => {
                 if (usage) {
                     const u = usage as any;
@@ -222,19 +228,9 @@ export async function runAskMode(initialQuestion?: string): Promise<void> {
                 if (!toolCalls || toolCalls.length === 0) {
                     activity.update("Thinking...");
                 }
-            }
-        };
-
-        if (messages.length > 0) {
-            generateOpts.messages = [...messages, { role: "user", content: [{ type: "text", text: finalInput }] }];
-        } else {
-            generateOpts.prompt = finalInput;
-        }
-
-        const result = await agent.stream(generateOpts);
-        const responseText = await result.text;
-        const answer = responseText?.trim() || "(no answer)";
-        messages = (await result.response).messages;
+            },
+        });
+        messages = turn.messages;
 
         sessionTracker.endTurn();
 
@@ -242,7 +238,12 @@ export async function runAskMode(initialQuestion?: string): Promise<void> {
             activity.stop();
         }
 
-        console.log(renderTerminalMarkdown(answer));
+        if (turn.error) {
+            console.log(chalk.red(`\n✖ ${describeError(turn.error)}`));
+            console.log(chalk.dim("  The conversation is kept, so you can ask again."));
+        } else {
+            console.log(renderTerminalMarkdown(turn.text.trim() || "(no answer)"));
+        }
         console.log();
 
         const nextInput = await text({
@@ -278,7 +279,9 @@ export async function runAskMode(initialQuestion?: string): Promise<void> {
 
     const fileContent = messages
         .filter(m => m.role === "user" || m.role === "assistant")
-        .map(m => `**${m.role.toUpperCase()}:**\n${m.content.map((c: any) => c.text).join("\n")}\n\n`)
+        .map(m => ({ role: m.role, text: messageText(m) }))
+        .filter(m => m.text)
+        .map(m => `**${m.role.toUpperCase()}:**\n${m.text}\n\n`)
         .join("\n");
 
     executor.createFile((filename as string), fileContent);

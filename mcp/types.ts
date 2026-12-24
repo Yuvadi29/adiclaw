@@ -7,6 +7,8 @@ export interface MCPTool<TInput = unknown, TResult = unknown>{
     description: string;
     // Schema used by AI SDK
     schema: any;
+    // True only if the tool cannot change anything. Other tools ask first.
+    readOnly?: boolean;
     // Execute tools
     execute(input: TInput): Promise<TResult>;
 }

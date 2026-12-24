@@ -1,4 +1,4 @@
-import { MCPRegistry } from "./registry";
+import { MCPRegistry, safeToolName } from "./registry";
 import { createMCPProvider } from "./runtime/client";
 import { githubProviderConfig } from "./providers/github";
 import { tool } from "ai";
@@ -28,13 +28,14 @@ export async function initMCP() {
     }
 }
 
-export function getAITools() {
+/** MCP tools for an agent. `readOnly` leaves out every tool that can change something. */
+export function getAITools(options: { readOnly?: boolean } = {}) {
     const aiTools: Record<string, any> = {};
     const mcpTools = mcpRegistry.getTools();
     
     for (const mcpTool of mcpTools) {
-        // Sanitize tool name (replace hyphens with underscores)
-        const safeName = mcpTool.name.replace(/-/g, '_');
+        const safeName = safeToolName(mcpTool.name);
+        if (options.readOnly && !mcpRegistry.isReadOnly(safeName)) continue;
         aiTools[safeName] = tool({
             description: mcpTool.description,
             inputSchema: mcpTool.schema,
