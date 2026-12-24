@@ -103,18 +103,17 @@ export function classifyTool(toolName: string): ToolCategory {
     }
     const workspaceTools = [
         "read_file",
-        "create_file",
-        "modify_file",
+        "edit_file",
+        "write_file",
         "delete_file",
-        "create_folder",
         "list_files",
         "search_files",
-        "analyze_codebase",
+        "grep",
         "list_skills",
         "read_skill",
         "search_memory",
+        "save_memory",
         "manage_tasks",
-        "run_tests",
     ];
     if (workspaceTools.includes(toolName)) {
         return "workspace";
@@ -281,7 +280,6 @@ class SessionTracker {
 
     incrementShellCommands() {
         this.metrics.shellCommands++;
-        this.metrics.toolsByCategory.shell++;
     }
 
     getEstimatedCost(): number {

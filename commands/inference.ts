@@ -1,7 +1,7 @@
 import chalk from "chalk";
 import type { Command } from "./types";
+import { aiSession } from "../ai/session";
 import { inferenceEngine } from "../inference";
-import { promptPrefixCache } from "../inference/cache/prompt-cache";
 import { modelRouter } from "../inference/router/model-router";
 import { modelManager } from "../inference/manager";
 
@@ -19,7 +19,7 @@ export const inferenceCommand: Command = {
 
     if (sub === "warmup" || sub === "prewarm") {
       process.stdout.write(chalk.cyan("⚡ Pre-warming model weights into unified memory...\n"));
-      const res = await modelManager.warmup();
+      const res = await modelManager.warmup(aiSession.get().model, aiSession.get().provider);
       if (res.success) {
         console.log(chalk.green(`✔ Pre-warmed model '${res.model}' on '${res.provider}' in ${res.durationMs}ms\n`));
       } else {
@@ -28,14 +28,7 @@ export const inferenceCommand: Command = {
       return;
     }
 
-    if (sub === "cache" && args[1] === "clear") {
-      promptPrefixCache.clear();
-      console.log(chalk.green("✔ Inference engine prefix cache cleared.\n"));
-      return;
-    }
-
     const status = inferenceEngine.getStatus();
-    const cacheStats = promptPrefixCache.getStats();
     const health = await modelRouter.checkHealth();
 
     const width = 68;
@@ -79,9 +72,8 @@ export const inferenceCommand: Command = {
 
     // Context & Prefix Cache Section
     console.log(padLine(chalk.magenta.bold("🧠 CONTEXT REUSE & KV CACHE")));
-    console.log(padLine(`  ${label("Prefix Cache Hit Rate:")} ${chalk.cyanBright.bold(`${cacheStats.hitRatePercentage}%`)} ${chalk.dim(`(${cacheStats.totalHits} hits / ${cacheStats.totalMisses} misses)`)}`));
-    console.log(padLine(`  ${label("Tokens Reused / Saved:")} ${chalk.greenBright.bold(cacheStats.totalTokensSaved.toLocaleString())} tokens`));
-    console.log(padLine(`  ${label("Cached Prefix Blocks:")} ${val(String(cacheStats.cachedPrefixes))}`));
+    console.log(padLine(`  ${label("Prefix Cache Hit Rate:")} ${chalk.cyanBright.bold(`${status.cacheHitRate}%`)} ${chalk.dim("(reported by the provider)")}`));
+    console.log(padLine(`  ${label("Tokens Reused / Saved:")} ${chalk.greenBright.bold(status.totalCachedTokens.toLocaleString())} tokens`));
 
     console.log(border("├" + "─".repeat(width - 2) + "┤"));
 
@@ -100,6 +92,6 @@ export const inferenceCommand: Command = {
     console.log(padLine(`  ${label("OpenRouter Cloud:")} ${openrouterStatus}`));
 
     console.log(border("╰" + "─".repeat(width - 2) + "╯"));
-    console.log(chalk.dim("  Commands: /inference warmup | /inference cache clear\n"));
+    console.log(chalk.dim("  Commands: /inference warmup\n"));
   },
 };

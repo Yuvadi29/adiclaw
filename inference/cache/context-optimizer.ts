@@ -1,4 +1,6 @@
 export interface ContextOptimizationOptions {
+  /** Compress only when the messages are estimated to exceed this. Default: always. */
+  maxContextTokens?: number;
   maxRecentDetailedTurns?: number;
   maxToolResultChars?: number;
   maxFileContextChars?: number;
@@ -14,6 +16,7 @@ export interface OptimizationResult {
 
 export class ContextOptimizer {
   private readonly defaultOptions: Required<ContextOptimizationOptions> = {
+    maxContextTokens: 0,
     maxRecentDetailedTurns: 3,
     maxToolResultChars: 400,
     maxFileContextChars: 12000, // ~3000 tokens
@@ -41,6 +44,16 @@ export class ContextOptimizer {
     let initialLength = 0;
     for (const m of messages) {
       initialLength += this.getMessageCharLength(m);
+    }
+
+    if (Math.ceil(initialLength / 3.8) <= opts.maxContextTokens) {
+      return {
+        optimizedMessages: messages,
+        optimizedSystem: systemPrompt,
+        retainedTokensEstimate: Math.ceil(initialLength / 3.8),
+        prunedTokensEstimate: 0,
+        prefixInvariantText: systemPrompt || "",
+      };
     }
 
     const totalMessages = messages.length;
@@ -76,45 +89,48 @@ export class ContextOptimizer {
   }
 
   /**
-   * Compress older messages containing bulky tool results or lengthy outputs
+   * Shorten the tool results in an older message. What the user and the
+   * assistant wrote is never cut: it holds the task and the decisions so far.
    */
   private compressOldMessage(msg: any, maxChars: number): any {
-    if (!msg) return msg;
-
-    // Standard Vercel AI SDK / OpenAI message structure
-    if (msg.role === "tool" || (msg.content && Array.isArray(msg.content))) {
-      if (Array.isArray(msg.content)) {
-        const compressedContent = msg.content.map((part: any) => {
-          if (part.type === "tool-result" && typeof part.result === "string" && part.result.length > maxChars) {
-            const preview = part.result.slice(0, Math.floor(maxChars * 0.7));
-            const omitted = part.result.length - preview.length;
-            return {
-              ...part,
-              result: `${preview}\n... [${omitted} chars truncated from earlier turn history]`,
-            };
-          }
-          if (part.type === "text" && typeof part.text === "string" && part.text.length > maxChars * 2) {
-            const preview = part.text.slice(0, maxChars);
-            return {
-              ...part,
-              text: `${preview}\n... [earlier turn output condensed]`,
-            };
-          }
-          return part;
-        });
-        return { ...msg, content: compressedContent };
-      }
-
-      // If content is string
-      if (typeof msg.content === "string" && msg.content.length > maxChars) {
-        return {
-          ...msg,
-          content: `${msg.content.slice(0, maxChars)}\n... [truncated for context efficiency]`,
-        };
-      }
+    if (msg?.role !== "tool") return msg;
+    if (typeof msg.content === "string") {
+      return { ...msg, content: this.shorten(msg.content, maxChars) };
     }
+    if (!Array.isArray(msg.content)) return msg;
 
-    return msg;
+    return {
+      ...msg,
+      content: msg.content.map((part: any) => {
+        if (part.type !== "tool-result") return part;
+
+        // AI SDK 5+ nests the payload: { output: { type, value } }
+        const output = part.output;
+        if (output?.type === "text" || output?.type === "error-text") {
+          return { ...part, output: { ...output, value: this.shorten(output.value, maxChars) } };
+        }
+        if (output?.type === "json" || output?.type === "error-json") {
+          const text = this.asText(output.value);
+          if (text.length <= maxChars) return part;
+          const type = output.type === "json" ? "text" : "error-text";
+          return { ...part, output: { ...output, type, value: this.shorten(text, maxChars) } };
+        }
+        if (typeof part.result === "string") {
+          return { ...part, result: this.shorten(part.result, maxChars) };
+        }
+        return part;
+      }),
+    };
+  }
+
+  private asText(value: unknown): string {
+    return typeof value === "string" ? value : (JSON.stringify(value) ?? "");
+  }
+
+  private shorten(text: string, maxChars: number): string {
+    if (text.length <= maxChars) return text;
+    const kept = text.slice(0, Math.floor(maxChars * 0.7));
+    return `${kept}\n... [${text.length - kept.length} chars truncated from earlier turn history]`;
   }
 
   private getMessageCharLength(msg: any): number {
@@ -124,8 +140,8 @@ export class ContextOptimizer {
       return msg.content.reduce((acc: number, part: any) => {
         if (typeof part.text === "string") return acc + part.text.length;
         if (typeof part.result === "string") return acc + part.result.length;
-        if (typeof part.output === "string") return acc + part.output.length;
-        return acc + 50;
+        const payload = part.output?.value ?? part.output ?? part.input;
+        return acc + (payload === undefined ? 50 : this.asText(payload).length);
       }, 0);
     }
     return 100;
