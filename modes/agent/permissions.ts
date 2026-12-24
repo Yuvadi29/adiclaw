@@ -37,7 +37,10 @@ export function setKeyboardOwner(pause: (() => () => void) | undefined) {
 }
 
 async function askUser(request: PermissionRequest): Promise<PermissionAnswer> {
-    if (!process.stdin.isTTY) return "deny"; // nobody can answer
+    if (activity.silent || !process.stdin.isTTY) {
+        console.error(`Not allowed: ${request.title}. Allow it with --allow ${JSON.stringify(request.key)}`);
+        return "deny"; // nobody can answer
+    }
 
     const resumeActivity = activity.pause();
     const resumeKeyboard = pauseKeyboard?.();
@@ -62,7 +65,11 @@ export class PermissionGate {
     private readonly allowed = new Set<string>();
     private queue: Promise<unknown> = Promise.resolve();
 
-    constructor(private readonly ask: AskPermission = askUser) { }
+    /** `preapproved` rules come from the user's settings and outlast a reset. */
+    constructor(
+        private readonly ask: AskPermission = askUser,
+        private readonly preapproved: readonly string[] = [],
+    ) { }
 
     /** Run `execute` after everything queued before it, if the request is allowed. */
     run<T>(
@@ -73,7 +80,7 @@ export class PermissionGate {
         const result = this.queue.then(async () => {
             signal?.throwIfAborted();
             const details = await request();
-            if (!this.allowed.has(details.key)) {
+            if (!this.allowed.has(details.key) && !this.preapproved.includes(details.key)) {
                 const answer = await this.ask(details);
                 signal?.throwIfAborted();
                 if (answer === "deny") {

@@ -4,14 +4,12 @@ import { wrapLanguageModel, type LanguageModel } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { createOllama } from "ai-sdk-ollama";
 import type { InferenceMode } from "./types";
+import { settings } from "../config/settings";
 import { aiSession } from "../ai/session";
 import { contextOptimizer } from "./cache/context-optimizer";
+import { contextWindow, estimateTokens } from "./context-window";
 import { macHardware } from "./hardware";
 import { metricsCollector } from "./telemetry/metrics-collector";
-
-const openRouter = createOpenRouter({
-  apiKey: process.env.OPENROUTER_API_KEY || "",
-});
 
 /**
  * The Ollama provider drops the caller's abort signal, so a cancelled answer
@@ -25,32 +23,32 @@ const ollama = createOllama({
   }) as typeof fetch,
 });
 
-/** Assumed window for cloud models, whose real limit is not looked up. */
-const CLOUD_CONTEXT_TOKENS = 100_000;
 /** Room left for the model's reply. */
 const REPLY_TOKENS = 2_048;
 
-function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 3.8);
+/** The model for a kind of request: the small one, if set, for work beside the conversation. */
+export function modelFor(mode?: InferenceMode): string {
+  const isSideWork = mode === "compact" || mode === "explore";
+  return (isSideWork && settings().smallModel) || aiSession.get().model;
 }
 
 /** The session's model for the AI SDK, with context trimming and timing. */
 export function createInferenceModel(mode?: InferenceMode): LanguageModel {
   const session = aiSession.get();
-  const provider = (session.provider || "ollama").toLowerCase();
-  const modelName = session.model || (provider === "ollama" ? "gemma4:latest" : "openrouter/free");
+  const { provider } = session;
+  const modelName = modelFor(mode);
+  const windowSize = contextWindow({ provider, model: modelName });
 
   let baseModel: any;
-  let contextWindow = CLOUD_CONTEXT_TOKENS;
   if (provider === "openrouter") {
     // Most providers reuse a repeated prompt start by themselves. Anthropic models need asking.
+    const openRouter = createOpenRouter({ apiKey: settings().keys.openrouter ?? "" });
     baseModel = openRouter(
       modelName,
       modelName.startsWith("anthropic/") ? { cache_control: { type: "ephemeral" } } : {},
     );
   } else {
     const hw = macHardware.getOptionsForMode(mode);
-    contextWindow = hw.num_ctx || 16384;
     baseModel = ollama(modelName, {
       keep_alive: "2h",
       // Unset, a thinking model reasons first and the provider hides it: a long silent wait
@@ -58,7 +56,7 @@ export function createInferenceModel(mode?: InferenceMode): LanguageModel {
       // Adds its own retries on top of the agent loop's
       reliableToolCalling: false,
       options: {
-        num_ctx: contextWindow,
+        num_ctx: windowSize,
         num_thread: hw.num_thread,
         num_gpu: hw.num_gpu,
         num_batch: hw.num_batch,
@@ -76,41 +74,40 @@ export function createInferenceModel(mode?: InferenceMode): LanguageModel {
         const rest = params.prompt.filter((m) => m.role !== "system");
         if (rest.length <= 6) return params;
 
-        const fixedTokens = estimateTokens(JSON.stringify([system, params.tools ?? []]));
+        const fixedTokens = estimateTokens([system, params.tools ?? []]);
         const { optimizedMessages } = contextOptimizer.optimizeMessages(rest, undefined, {
           maxRecentDetailedTurns: 3,
           maxToolResultChars: 2000,
-          maxContextTokens: Math.max(0, contextWindow - REPLY_TOKENS - fixedTokens),
+          maxContextTokens: Math.max(0, windowSize - REPLY_TOKENS - fixedTokens),
         });
         return { ...params, prompt: [...system, ...optimizedMessages] };
       },
 
       wrapStream: async ({ doStream, params }) => {
         const requestId = `inf_${randomUUID()}`;
-        metricsCollector.initRequest(requestId, provider as any, modelName);
+        metricsCollector.start(requestId, modelName);
 
         let result;
         try {
           result = await abortSignals.run(params.abortSignal, () => doStream());
         } catch (error) {
-          metricsCollector.recordFailure(requestId, params.abortSignal?.aborted);
+          metricsCollector.fail(requestId, params.abortSignal?.aborted);
           throw error;
         }
 
         const timing = new TransformStream({
           transform(chunk: any, controller) {
             if (chunk.type === "text-delta" || chunk.type === "reasoning-delta" || chunk.type === "tool-call") {
-              metricsCollector.recordFirstToken(requestId);
+              metricsCollector.firstToken(requestId);
             } else if (chunk.type === "finish") {
-              const input = chunk.usage?.inputTokens;
-              const output = chunk.usage?.outputTokens?.total;
-              metricsCollector.recordCompletion(requestId, {
-                input: input?.total,
-                output,
-                total: (input?.total ?? 0) + (output ?? 0),
-                cached: input?.cacheRead ?? 0,
-                cacheHit: (input?.cacheRead ?? 0) > 0,
+              const { inputTokens, outputTokens } = chunk.usage ?? {};
+              metricsCollector.complete(requestId, {
+                input: inputTokens?.total,
+                output: outputTokens?.total,
+                cached: inputTokens?.cacheRead,
               });
+            } else if (chunk.type === "error") {
+              metricsCollector.fail(requestId, params.abortSignal?.aborted);
             }
             controller.enqueue(chunk);
           },

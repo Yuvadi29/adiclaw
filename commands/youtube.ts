@@ -1,14 +1,14 @@
 import chalk from "chalk";
 import type { Command } from "./types";
 import { getMyChannel } from "../youtube/channel";
-import { getCodingAddaAnalytics } from "../youtube/analytics";
+import { getChannelAnalytics } from "../youtube/analytics";
 import { renderYouTubeDashboard } from "../youtube/dashboard";
 import { setYouTubeSession } from "../youtube/session";
 
 export const youtubeCommand: Command = {
   name: "youtube",
   aliases: ["yt"],
-  description: "View Coding Adda YouTube Studio analytics dashboard",
+  description: "Show your YouTube channel's statistics",
 
   async execute(args?: string[]) {
     const periodArg = args?.[0]?.toLowerCase();
@@ -19,11 +19,11 @@ export const youtubeCommand: Command = {
     else if (periodArg === "90d" || periodArg === "90") period = "90d";
     else if (periodArg === "365d" || periodArg === "365" || periodArg === "1y") period = "365d";
 
-    console.log(chalk.gray(`\nFetching Coding Adda YouTube analytics (${period})...\n`));
+    console.log(chalk.gray(`\nFetching YouTube analytics (${period})...\n`));
 
     try {
       const channel = await getMyChannel();
-      const analytics = await getCodingAddaAnalytics({ period });
+      const analytics = await getChannelAnalytics({ period });
 
       setYouTubeSession(channel, analytics);
       renderYouTubeDashboard(channel, analytics);

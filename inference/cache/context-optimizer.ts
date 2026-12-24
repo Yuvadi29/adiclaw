@@ -3,7 +3,6 @@ export interface ContextOptimizationOptions {
   maxContextTokens?: number;
   maxRecentDetailedTurns?: number;
   maxToolResultChars?: number;
-  maxFileContextChars?: number;
 }
 
 export interface OptimizationResult {
@@ -11,7 +10,6 @@ export interface OptimizationResult {
   optimizedSystem?: string;
   retainedTokensEstimate: number;
   prunedTokensEstimate: number;
-  prefixInvariantText: string;
 }
 
 export class ContextOptimizer {
@@ -19,7 +17,6 @@ export class ContextOptimizer {
     maxContextTokens: 0,
     maxRecentDetailedTurns: 3,
     maxToolResultChars: 400,
-    maxFileContextChars: 12000, // ~3000 tokens
   };
 
   /**
@@ -37,7 +34,6 @@ export class ContextOptimizer {
         optimizedSystem: systemPrompt,
         retainedTokensEstimate: 0,
         prunedTokensEstimate: 0,
-        prefixInvariantText: systemPrompt || "",
       };
     }
 
@@ -52,7 +48,6 @@ export class ContextOptimizer {
         optimizedSystem: systemPrompt,
         retainedTokensEstimate: Math.ceil(initialLength / 3.8),
         prunedTokensEstimate: 0,
-        prefixInvariantText: systemPrompt || "",
       };
     }
 
@@ -84,7 +79,6 @@ export class ContextOptimizer {
       optimizedSystem: systemPrompt,
       retainedTokensEstimate: retainedTokens,
       prunedTokensEstimate: prunedTokens,
-      prefixInvariantText: systemPrompt || "",
     };
   }
 
@@ -145,18 +139,6 @@ export class ContextOptimizer {
       }, 0);
     }
     return 100;
-  }
-
-  /**
-   * Structure invariant prefix: System prompt + Tool descriptions
-   */
-  buildInvariantPrefix(systemPrompt: string, tools?: Record<string, any>): string {
-    const parts = [systemPrompt.trim()];
-    if (tools && Object.keys(tools).length > 0) {
-      const toolNames = Object.keys(tools).sort().join(",");
-      parts.push(`Available tools: ${toolNames}`);
-    }
-    return parts.join("\n---\n");
   }
 }
 

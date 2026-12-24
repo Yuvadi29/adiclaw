@@ -1,6 +1,12 @@
+import { settings } from "../config/settings";
 import { getYouTubeClient } from "./client";
 
-export const CHANNEL_ID = "UChVzP7gNOlkymoo000Y9_6Q";
+/** The configured channel. Throws with how to set one if there is none. */
+export function youtubeChannel(): { channelId: string; name: string } {
+  const { youtube } = settings();
+  if (!youtube) throw new Error("No YouTube channel is set. Add one with: adiclaw setup");
+  return youtube;
+}
 
 export interface YouTubeChannelSummary {
   id: string;
@@ -15,11 +21,12 @@ export interface YouTubeChannelSummary {
 }
 
 export async function getMyChannel(): Promise<YouTubeChannelSummary> {
+  const { channelId } = youtubeChannel();
   const youtube = await getYouTubeClient();
 
   const response = await youtube.channels.list({
     part: ["snippet", "statistics"],
-    id: [CHANNEL_ID],
+    id: [channelId],
   });
 
   const channel = response.data.items?.[0];
@@ -27,8 +34,8 @@ export async function getMyChannel(): Promise<YouTubeChannelSummary> {
   if (!channel) {
     throw new Error(
       [
-        "Coding Adda YouTube channel could not be found.",
-        `Channel ID: ${CHANNEL_ID}`,
+        "The YouTube channel could not be found.",
+        `Channel ID: ${channelId}`,
         "",
         "Check that the configured channel ID is correct.",
       ].join("\n"),
@@ -36,7 +43,7 @@ export async function getMyChannel(): Promise<YouTubeChannelSummary> {
   }
 
   return {
-    id: CHANNEL_ID,
+    id: channelId,
     title: channel.snippet?.title ?? "",
     description: channel.snippet?.description ?? "",
     subscribers: Number(channel.statistics?.subscriberCount ?? 0),

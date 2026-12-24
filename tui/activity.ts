@@ -18,6 +18,9 @@ export class ActivityRenderer {
     private tail = "";
     private held: string[] = [];
 
+    /** Show nothing, for `adiclaw -p`, whose output is only the answer. */
+    silent = false;
+
     constructor(private readonly out: NodeJS.WriteStream = process.stdout) { }
 
     get isBusy() {
@@ -50,6 +53,7 @@ export class ActivityRenderer {
     }
 
     print(text: string) {
+        if (this.silent) return;
         if (this.paused) {
             this.held.push(text);
             return;
@@ -84,7 +88,7 @@ export class ActivityRenderer {
     }
 
     private draw() {
-        if (!this.active || this.paused || !this.out.isTTY) return;
+        if (this.silent || !this.active || this.paused || !this.out.isTTY) return;
         const seconds = Math.floor((Date.now() - this.startedAt) / 1000);
         const icon = FRAMES[this.frame++ % FRAMES.length]!;
         const hint = `(${seconds}s · esc to interrupt)`;

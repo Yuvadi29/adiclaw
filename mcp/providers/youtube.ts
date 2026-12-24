@@ -1,7 +1,6 @@
-import { tool } from "ai";
 import { z } from "zod";
-import { getMyChannel, CHANNEL_ID } from "../../youtube/channel";
-import { getCodingAddaAnalytics } from "../../youtube/analytics";
+import { getMyChannel, youtubeChannel } from "../../youtube/channel";
+import { getChannelAnalytics } from "../../youtube/analytics";
 import { getYouTubeClient } from "../../youtube/client";
 import { renderYouTubeDashboard } from "../../youtube/dashboard";
 import type { MCPProvider, MCPTool } from "../types";
@@ -57,7 +56,7 @@ export const rawYouTubeTools = {
   youtube_channel: {
     name: "youtube_channel",
     description:
-      "Get current Coding Adda YouTube channel statistics and metadata (subscribers, lifetime views, video uploads, channel ID, description).",
+      "Get the user's YouTube channel statistics and metadata (subscribers, lifetime views, video uploads, channel ID, description).",
     schema: z.object({}),
     execute: async () => {
       try {
@@ -87,7 +86,7 @@ export const rawYouTubeTools = {
   youtube_analytics: {
     name: "youtube_analytics",
     description:
-      "Get YouTube analytics performance report for the Coding Adda channel (views, watch time, avg view duration, likes, comments, subscriber gains/losses, retention rate). Supports periods: '7d', '28d', '90d', '365d' or custom date ranges.",
+      "Get YouTube analytics performance report for the user's channel (views, watch time, avg view duration, likes, comments, subscriber gains/losses, retention rate). Supports periods: '7d', '28d', '90d', '365d' or custom date ranges.",
     schema: z.object({
       period: z
         .enum(["7d", "28d", "90d", "365d"])
@@ -114,7 +113,7 @@ export const rawYouTubeTools = {
     }) => {
       try {
         const channel = await getMyChannel();
-        const analytics = await getCodingAddaAnalytics({ period, startDate, endDate });
+        const analytics = await getChannelAnalytics({ period, startDate, endDate });
 
         const netSubs = analytics.subscribersGained - analytics.subscribersLost;
         const watchHours = analytics.estimatedMinutesWatched / 60;
@@ -168,7 +167,7 @@ export const rawYouTubeTools = {
   youtube_top_videos: {
     name: "youtube_top_videos",
     description:
-      "Get top performing videos from the Coding Adda YouTube channel ranked by view count, likes, comments, or engagement. Use this whenever the user asks for top videos, best performing videos, most popular videos, or highest view count videos.",
+      "Get top performing videos from the user's YouTube channel ranked by view count, likes, comments, or engagement. Use this whenever the user asks for top videos, best performing videos, most popular videos, or highest view count videos.",
     schema: z.object({
       limit: z
         .number()
@@ -199,7 +198,7 @@ export const rawYouTubeTools = {
         // Query YouTube search for channel videos ordered by viewCount
         const searchResponse = await youtube.search.list({
           part: ["snippet"],
-          channelId: CHANNEL_ID,
+          channelId: youtubeChannel().channelId,
           type: ["video"],
           order: "viewCount",
           maxResults: Math.min(50, Math.max(limit * 2, 20)),
@@ -212,7 +211,7 @@ export const rawYouTubeTools = {
         if (videoIds.length === 0) {
           return {
             success: true,
-            channel: "Coding Adda",
+            channel: youtubeChannel().name,
             totalReturned: 0,
             rankedBy: sortBy,
             videos: [],
@@ -264,7 +263,7 @@ export const rawYouTubeTools = {
 
         return {
           success: true,
-          channel: "Coding Adda",
+          channel: youtubeChannel().name,
           rankedBy: sortBy,
           totalReturned: topVideos.length,
           videos: topVideos,
@@ -281,7 +280,7 @@ export const rawYouTubeTools = {
   youtube_list_videos: {
     name: "youtube_list_videos",
     description:
-      "List uploaded videos from Coding Adda channel. Supports order: 'date' for recent uploads, or 'viewCount' for top performing videos.",
+      "List uploaded videos from the user's channel. Supports order: 'date' for recent uploads, or 'viewCount' for top performing videos.",
     schema: z.object({
       limit: z
         .number()
@@ -310,7 +309,7 @@ export const rawYouTubeTools = {
         if (order === "viewCount") {
           const searchResponse = await youtube.search.list({
             part: ["snippet"],
-            channelId: CHANNEL_ID,
+            channelId: youtubeChannel().channelId,
             type: ["video"],
             order: "viewCount",
             maxResults: limit,
@@ -323,7 +322,7 @@ export const rawYouTubeTools = {
           if (videoIds.length === 0) {
             return {
               success: true,
-              channel: "Coding Adda",
+              channel: youtubeChannel().name,
               totalReturned: 0,
               videos: [],
             };
@@ -351,7 +350,7 @@ export const rawYouTubeTools = {
 
           return {
             success: true,
-            channel: "Coding Adda",
+            channel: youtubeChannel().name,
             order: "viewCount",
             totalReturned: videos.length,
             videos,
@@ -360,14 +359,14 @@ export const rawYouTubeTools = {
 
         const channelResponse = await youtube.channels.list({
           part: ["contentDetails"],
-          id: [CHANNEL_ID],
+          id: [youtubeChannel().channelId],
         });
 
         const uploadsPlaylistId =
           channelResponse.data.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
 
         if (!uploadsPlaylistId) {
-          throw new Error("Coding Adda uploads playlist could not be found.");
+          throw new Error("The uploads playlist could not be found.");
         }
 
         const playlistResponse = await youtube.playlistItems.list({
@@ -383,7 +382,7 @@ export const rawYouTubeTools = {
         if (videoIds.length === 0) {
           return {
             success: true,
-            channel: "Coding Adda",
+            channel: youtubeChannel().name,
             totalReturned: 0,
             videos: [],
           };
@@ -410,7 +409,7 @@ export const rawYouTubeTools = {
 
         return {
           success: true,
-          channel: "Coding Adda",
+          channel: youtubeChannel().name,
           order: "date",
           totalReturned: videos.length,
           videos,
@@ -428,11 +427,11 @@ export const rawYouTubeTools = {
   youtube_search_videos: {
     name: "youtube_search_videos",
     description:
-      "Search Coding Adda YouTube videos by keyword (e.g. topic, technology, title search), returning matching videos with stats and URLs.",
+      "Search the user's YouTube videos by keyword (e.g. topic, technology, title search), returning matching videos with stats and URLs.",
     schema: z.object({
       query: z
         .string()
-        .describe("Search query keywords to find in Coding Adda channel videos."),
+        .describe("Search query keywords to find in the channel's videos."),
       limit: z
         .number()
         .int()
@@ -448,7 +447,7 @@ export const rawYouTubeTools = {
 
         const searchResponse = await youtube.search.list({
           part: ["snippet"],
-          channelId: CHANNEL_ID,
+          channelId: youtubeChannel().channelId,
           q: query,
           type: ["video"],
           maxResults: limit,
@@ -622,7 +621,7 @@ export const rawYouTubeTools = {
   youtube_render_dashboard: {
     name: "youtube_render_dashboard",
     description:
-      "Render the visual YouTube Studio Terminal UI dashboard for Coding Adda directly into the console output.",
+      "Render the visual YouTube Studio Terminal UI dashboard directly into the console output.",
     schema: z.object({
       period: z
         .enum(["7d", "28d", "90d", "365d"])
@@ -637,7 +636,7 @@ export const rawYouTubeTools = {
     }) => {
       try {
         const channel = await getMyChannel();
-        const analytics = await getCodingAddaAnalytics({ period });
+        const analytics = await getChannelAnalytics({ period });
         renderYouTubeDashboard(channel, analytics);
 
         return {
@@ -734,20 +733,3 @@ export const youtubeMCPProvider: MCPProvider = {
     }));
   },
 };
-
-export function createYouTubeMCPProvider(): MCPProvider {
-  return youtubeMCPProvider;
-}
-
-export function createYouTubeTools() {
-  const tools: Record<string, any> = {};
-  for (const [key, def] of Object.entries(rawYouTubeTools)) {
-    tools[key] = tool({
-      description: def.description,
-      inputSchema: def.schema,
-      execute: def.execute as any,
-    });
-  }
-  return tools;
-}
-

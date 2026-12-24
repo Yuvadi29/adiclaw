@@ -90,6 +90,18 @@ describe("permission gate", () => {
         expect(asked.length).toBe(2);
     });
 
+    test("rules from settings do not ask, and survive a new conversation", async () => {
+        const asked: string[] = [];
+        const gate = new PermissionGate(async (r) => { asked.push(r.title); return "deny"; }, ["edit", "shell:bun test"]);
+        const { tools, read } = writeTools(gate);
+        gate.reset();
+        await call(tools.write_file, { path: "a.txt", content: "x" });
+        expect(read()).toBe("x");
+        await call(tools.execute_shell, { command: "bun test; rm a.txt" });
+        await call(tools.delete_file, { path: "a.txt" });
+        expect(asked).toEqual(["Run command", "Delete a.txt"]);
+    });
+
     test("arguments cannot send control codes to the terminal", () => {
         expect(formatArgs({ x: "\u001b[2Jhi\u009b2J" })).not.toMatch(/[\u001b\u009b]/);
     });

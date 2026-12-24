@@ -1,5 +1,6 @@
 import { tool } from "ai";
 import { z } from "zod";
+import { settings } from "../../config/settings";
 import type Firecrawl from "@mendable/firecrawl-js";
 
 let client: Firecrawl | null = null;
@@ -9,7 +10,7 @@ async function getClient(): Promise<Firecrawl> {
   if (client) return client;
   const { default: FirecrawlClient } = await import("@mendable/firecrawl-js");
   client = new FirecrawlClient({
-    apiKey: process.env.FIRECRAWL_API_KEY,
+    apiKey: settings().keys.firecrawl,
   });
   return client;
 }

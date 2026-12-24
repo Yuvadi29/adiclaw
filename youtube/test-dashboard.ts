@@ -1,11 +1,11 @@
-import { getCodingAddaAnalytics } from "./analytics";
+import { getChannelAnalytics } from "./analytics";
 import { getMyChannel } from "./channel";
 import { renderYouTubeDashboard } from "./dashboard";
 
 try {
   const channel = await getMyChannel();
 
-  const analytics = await getCodingAddaAnalytics();
+  const analytics = await getChannelAnalytics();
 
   renderYouTubeDashboard(channel, analytics);
 } catch (error) {

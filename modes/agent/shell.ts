@@ -10,6 +10,8 @@ export interface RunOptions {
     timeoutMs?: number;
     signal?: AbortSignal;
     onOutput?: (chunk: string) => void;
+    /** Text for the program's standard input. */
+    input?: string;
 }
 
 export interface RunResult {
@@ -51,9 +53,12 @@ export function run(command: string, args: string[] | undefined, options: RunOpt
             cwd,
             shell: args ? false : (Bun.which("bash") ?? true),
             detached: true, // its own process group, so everything it starts can be stopped
-            stdio: ["ignore", "pipe", "pipe"],
+            stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
             env: { ...process.env, PAGER: "cat", GIT_PAGER: "cat" },
         });
+
+        child.stdin?.on("error", () => { }); // the program may not read it
+        child.stdin?.end(options.input);
 
         const output = new OutputBuffer();
         const collect = (stream: NodeJS.ReadableStream) => {

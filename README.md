@@ -27,6 +27,10 @@
 - **Streaming:** answers are rendered as they arrive.
 - **Project instructions:** `CLAUDE.md` (or `AGENTS.md`) is loaded automatically.
 - **Integrations:** GitHub (MCP), YouTube analytics, Obsidian and Firecrawl. GitHub and YouTube tools are sent to the model only when needed, which keeps requests small.
+- **Saved conversations:** carry on after closing the terminal, and long ones are summarised automatically when the context fills up.
+- **Subagents:** broad research runs in a separate read-only agent, so the main conversation stays small.
+- **Your own MCP servers and hooks**, set up in one file.
+- **Optional sandbox** for shell commands on macOS and Linux.
 - **Local or cloud models:** Ollama or OpenRouter.
 - **Protected files:** `.env*`, `client_secret*.json` and git internals are blocked from the file tools. A shell command you approve can still read them.
 
@@ -58,12 +62,16 @@ The system prompt and tool list stay the same between turns, so the model can re
 | `/agent [task]` | Do a task, or switch to Agent mode |
 | `/ask [question]` | Ask one read-only question, or switch to Ask mode |
 | `/plan [goal]` | Draft a plan, pick steps and run them |
+| `/resume` | Carry on an earlier conversation in this folder |
+| `/compact [focus]` | Summarise the conversation to free context |
+| `/context` | Show how much context is in use |
 | `/undo` | Restore the files from the agent's last edits |
 | `/save [name.md]` | Save the conversation as Markdown |
 | `/think [on\|off]` | Reasoning for local thinking models. Off is faster |
 | `/model [name]` | Switch model |
 | `/inference` | Timing and cache figures; `/inference warmup` loads the model |
-| `/youtube` | Coding Adda YouTube dashboard |
+| `/youtube` | Your YouTube channel's statistics |
+| `/mcp` | State of integrations and MCP servers |
 | `/status` | Session statistics |
 | `/help` | Display command reference and keybindings |
 | `/clear` | Start a new conversation |
@@ -77,7 +85,7 @@ While it works, press **Esc** to interrupt. At the prompt, **Ctrl+C** clears the
 
 - The prompt appears at once. MCP servers connect and the model loads in the background.
 - Local models read the system prompt and tools before your first message.
-- Thinking is off by default for local models, because it means a long wait before the answer. Set `ADICLAW_THINK=1` or use `/think on` for hard tasks.
+- Thinking is off by default for local models, because it means a long wait before the answer. Set `"think": true` or use `/think on` for hard tasks.
 - Install [ripgrep](https://github.com/BurntSushi/ripgrep) for faster search in large projects.
 
 The model sets the ceiling: a small local model answers more slowly, and less well, than a hosted one.
@@ -107,21 +115,57 @@ The model sets the ceiling: a small local model answers more slowly, and less we
    bun install
    ```
 
-3. **Configure Environment Variables:**
-   Create a `.env` file in the root directory:
-   ```env
-   # Local Model Configuration (Ollama)
-   ADICLAW_PROVIDER=ollama
-   ADICLAW_MODEL=gemma4:latest
-
-   # Cloud Model Configuration (OpenRouter)
-   OPENROUTER_API_KEY=your_openrouter_api_key
-   OPENROUTER_DEFAULT_MODEL="openrouter/free"
-
-   # Optional Integrations
-   FIRECRAWL_API_KEY=your_firecrawl_api_key
-   GITHUB_PERSONAL_ACCESS_TOKEN=your_github_token
+3. **Make the `adiclaw` command available:**
+   ```bash
+   bun link
    ```
+
+4. **Choose a model and save your keys:**
+   ```bash
+   adiclaw setup
+   ```
+
+### Settings
+
+Settings live in `~/.adiclaw/`, so they work in every project. `adiclaw setup` writes both files and only you can read them.
+
+`config.json` (every field is optional):
+
+```json
+{
+  "provider": "ollama",
+  "model": "gemma4:latest",
+  "think": false,
+  "obsidianVault": "~/Documents/Notes",
+  "skillsDirs": ["~/my-skills"],
+  "youtube": { "channelId": "UC...", "name": "My Channel" },
+  "permissions": { "allow": ["shell:bun test", "shell:git add"] },
+  "smallModel": "name-of-a-smaller-model",
+  "contextWindow": 32768,
+  "sandbox": { "network": true },
+  "hooks": {
+    "postToolUse": [{ "tool": "edit_file", "command": "bunx tsc --noEmit" }]
+  },
+  "mcpServers": {
+    "files": { "command": "bunx", "args": ["some-mcp-server"], "readOnlyTools": ["search"] },
+    "docs": { "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer ..." } }
+  }
+}
+```
+
+| Setting | Meaning |
+|---|---|
+| `smallModel` | Model for summaries and subagents, from the same provider. With Ollama, a second model needs its own memory. |
+| `contextWindow` | Upper limit in tokens. Ollama allocates this much, 16384 by default. More needs more memory. |
+| `sandbox` | Commands can write only to the project, temporary folders and package caches, and cannot read folders such as `~/.ssh`. `"network": false` also blocks the network. Git remotes and hooks cannot be changed from inside it. |
+| `hooks` | Commands run before (`preToolUse`) or after (`postToolUse`) a tool, with `{ tool, input, output }` as JSON on standard input. `"tool": "*"` matches every tool. Before a tool, exit code 2 blocks it. After one, a failure is shown to the model. |
+| `mcpServers` | A local `command` or a remote `url`. Tools not in `readOnlyTools` ask for permission. |
+
+`permissions.allow` lists what never asks: `edit`, `delete`, `tool:<name>`, or `shell:` with a command such as `shell:bun test`. `shell:bun test` also covers `bun test src`, but nothing chained to it.
+
+`.env` holds the keys: `OPENROUTER_API_KEY`, `FIRECRAWL_API_KEY` and `GITHUB_PERSONAL_ACCESS_TOKEN`. Commands the agent runs do not receive keys from this file.
+
+A variable set in your shell (`ADICLAW_PROVIDER`, `ADICLAW_MODEL`, `ADICLAW_THINK` or a key) comes first, then `~/.adiclaw`, then the project's own `.env`.
 
 ---
 
@@ -130,8 +174,25 @@ The model sets the ceiling: a small local model answers more slowly, and less we
 Start it in the project you want to work on:
 
 ```bash
-bun run index.ts
+cd my-project
+adiclaw                 # start
+adiclaw --continue      # carry on the last conversation in this folder
+adiclaw --resume        # choose an earlier one
+adiclaw -p "Explain src/index.ts" --ask                      # one answer, read only
+adiclaw -p "Fix the failing test" --allow edit --allow "shell:bun test"
 ```
+
+Conversations are kept in `~/.adiclaw/sessions/`, readable only by you. They contain your messages, file contents and command output. Delete a file there to remove a conversation.
+
+## 🧪 Development
+
+```bash
+bun run check           # type check and tests, as CI does
+bun run eval            # 20 small coding tasks with your current model
+bun run eval fix-       # only tasks whose name contains "fix-"
+```
+
+Run the benchmark before and after changing a prompt, tool or model. It edits files in temporary folders and runs the tests there.
 
 ---
 
@@ -150,7 +211,9 @@ adiclaw/
 │   └── plan/           # Planner
 ├── mcp/                # GitHub and YouTube integrations
 ├── workspace/          # File walking and protected-file policy
+├── config/             # Settings and keys
 ├── commands/           # Slash commands
+├── evals/              # Benchmark tasks
 └── tui/                # Prompt, status line, Markdown streaming, Esc
 ```
 

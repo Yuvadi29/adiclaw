@@ -1,142 +1,68 @@
-import type { InferenceMetrics, InferenceStatus, InferenceProvider } from "../types";
+import type { InferenceMetrics, InferenceStatus } from "../types";
+
+const MAX_HISTORY = 100;
+const RECENT = 20;
+
+function average(values: number[]): number {
+  return values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
+}
 
 export class MetricsCollector {
-  private readonly metrics = new Map<string, InferenceMetrics>();
-  private readonly history: InferenceMetrics[] = [];
-  private readonly maxHistory = 100;
+  private readonly open = new Map<string, InferenceMetrics>();
+  private history: InferenceMetrics[] = [];
+  private total = 0;
+  private completed = 0;
+  private failed = 0;
+  private cancelled = 0;
 
-  private totalRequests = 0;
-  private completedRequests = 0;
-  private failedRequests = 0;
-  private cancelledRequests = 0;
-
-  private activeProvider: InferenceProvider = "ollama";
-  private activeModel = "";
-  private isPrewarmed = false;
-
-  initRequest(requestId: string, provider?: InferenceProvider, modelId?: string): InferenceMetrics {
-    const startedAt = Date.now();
-    const metric: InferenceMetrics = {
-      requestId,
-      startedAt,
-      provider: provider || this.activeProvider,
-      modelId: modelId || this.activeModel,
-    };
-    this.metrics.set(requestId, metric);
-    this.totalRequests++;
-    return metric;
+  start(requestId: string, modelId: string) {
+    this.open.set(requestId, { requestId, modelId, startedAt: Date.now() });
+    this.total++;
   }
 
-  recordFirstToken(requestId: string): number | undefined {
-    const metric = this.metrics.get(requestId);
-    if (!metric) return undefined;
-
-    if (metric.firstTokenAt === undefined) {
-      metric.firstTokenAt = Date.now();
-      metric.timeToFirstToken = metric.firstTokenAt - metric.startedAt;
-    }
-    return metric.timeToFirstToken;
+  firstToken(requestId: string) {
+    const metric = this.open.get(requestId);
+    if (!metric || metric.firstTokenAt !== undefined) return;
+    metric.firstTokenAt = Date.now();
+    metric.timeToFirstToken = metric.firstTokenAt - metric.startedAt;
   }
 
-  recordCompletion(
-    requestId: string,
-    tokens: { input?: number; output?: number; total?: number; cached?: number; cacheHit?: boolean },
-  ): InferenceMetrics | undefined {
-    const metric = this.metrics.get(requestId);
-    if (!metric) return undefined;
+  complete(requestId: string, tokens: { input?: number; output?: number; cached?: number }) {
+    const metric = this.open.get(requestId);
+    if (!metric) return;
+    this.open.delete(requestId);
+    metric.completedAt = Date.now();
+    metric.inputTokens = tokens.input;
+    metric.outputTokens = tokens.output;
+    metric.cachedTokens = tokens.cached;
 
-    const completedAt = Date.now();
-    metric.completedAt = completedAt;
-    metric.totalLatency = completedAt - metric.startedAt;
+    const seconds = (metric.completedAt - (metric.firstTokenAt ?? metric.startedAt)) / 1000;
+    if (tokens.output && seconds > 0) metric.tokensPerSecond = tokens.output / seconds;
 
-    if (metric.firstTokenAt) {
-      metric.promptEvalLatency = metric.firstTokenAt - metric.startedAt;
-      metric.generationLatency = completedAt - metric.firstTokenAt;
-    }
-
-    if (tokens.input !== undefined) metric.inputTokens = tokens.input;
-    if (tokens.output !== undefined) metric.outputTokens = tokens.output;
-    if (tokens.total !== undefined) metric.totalTokens = tokens.total;
-    if (tokens.cached !== undefined) metric.cachedTokens = tokens.cached;
-    if (tokens.cacheHit !== undefined) metric.cacheHit = tokens.cacheHit;
-
-    if (metric.outputTokens && metric.totalLatency && metric.totalLatency > 0) {
-      const genSeconds = (metric.generationLatency ? metric.generationLatency : metric.totalLatency) / 1000;
-      if (genSeconds > 0) {
-        metric.tokensPerSecond = Number((metric.outputTokens / genSeconds).toFixed(1));
-      }
-    }
-
-    this.completedRequests++;
-    this.history.push({ ...metric });
-    if (this.history.length > this.maxHistory) {
-      this.history.shift();
-    }
-
-    return metric;
+    this.completed++;
+    this.history = [...this.history, metric].slice(-MAX_HISTORY);
   }
 
-  recordFailure(requestId: string, wasCancelled = false): void {
-    if (wasCancelled) {
-      this.cancelledRequests++;
-    } else {
-      this.failedRequests++;
-    }
-    const metric = this.metrics.get(requestId);
-    if (metric) {
-      metric.completedAt = Date.now();
-      metric.totalLatency = metric.completedAt - metric.startedAt;
-    }
+  fail(requestId: string, wasCancelled = false) {
+    if (!this.open.delete(requestId)) return;
+    if (wasCancelled) this.cancelled++;
+    else this.failed++;
   }
 
-  setActiveState(provider: InferenceProvider, model: string, prewarmed: boolean): void {
-    this.activeProvider = provider;
-    this.activeModel = model;
-    this.isPrewarmed = prewarmed;
-  }
-
-  getStatus(activeRequestsCount = 0): InferenceStatus {
-    const recent = this.history.slice(-20);
-    const validTTFT = recent.filter((m) => m.timeToFirstToken !== undefined).map((m) => m.timeToFirstToken!);
-    const validTPS = recent.filter((m) => m.tokensPerSecond !== undefined).map((m) => m.tokensPerSecond!);
-
-    const avgTTFT = validTTFT.length ? Math.round(validTTFT.reduce((a, b) => a + b, 0) / validTTFT.length) : 0;
-    const avgTPS = validTPS.length ? Number((validTPS.reduce((a, b) => a + b, 0) / validTPS.length).toFixed(1)) : 0;
-
-    const hitCount = recent.filter((m) => m.cacheHit).length;
-    const cacheHitRate = recent.length ? Number(((hitCount / recent.length) * 100).toFixed(1)) : 0;
-    const totalCachedTokens = this.history.reduce((acc, m) => acc + (m.cachedTokens || 0), 0);
-
+  getStatus(): InferenceStatus {
+    const recent = this.history.slice(-RECENT);
+    const input = recent.reduce((sum, m) => sum + (m.inputTokens ?? 0), 0);
+    const cached = recent.reduce((sum, m) => sum + (m.cachedTokens ?? 0), 0);
     return {
-      activeRequests: activeRequestsCount,
-      totalRequests: this.totalRequests,
-      completedRequests: this.completedRequests,
-      failedRequests: this.failedRequests,
-      cancelledRequests: this.cancelledRequests,
-      activeProvider: this.activeProvider,
-      activeModel: this.activeModel,
-      isPrewarmed: this.isPrewarmed,
-      averageTTFT: avgTTFT,
-      averageTPS: avgTPS,
-      cacheHitRate,
-      totalCachedTokens,
+      totalRequests: this.total,
+      completedRequests: this.completed,
+      failedRequests: this.failed,
+      cancelledRequests: this.cancelled,
+      averageTTFT: Math.round(average(recent.flatMap((m) => m.timeToFirstToken ?? []))),
+      averageTPS: Number(average(recent.flatMap((m) => m.tokensPerSecond ?? [])).toFixed(1)),
+      cacheHitRate: input ? Number(((cached / input) * 100).toFixed(1)) : 0,
+      totalCachedTokens: this.history.reduce((sum, m) => sum + (m.cachedTokens ?? 0), 0),
     };
-  }
-
-  getMetrics(requestId?: string): InferenceMetrics | InferenceMetrics[] | undefined {
-    if (requestId) {
-      return this.metrics.get(requestId);
-    }
-    return [...this.history];
-  }
-
-  clear(): void {
-    this.metrics.clear();
-    this.history.length = 0;
-    this.totalRequests = 0;
-    this.completedRequests = 0;
-    this.failedRequests = 0;
-    this.cancelledRequests = 0;
   }
 }
 
