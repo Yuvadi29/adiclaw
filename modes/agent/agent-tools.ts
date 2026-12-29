@@ -1,182 +1,172 @@
+import chalk from "chalk";
 import { tool } from "ai";
 import { z } from "zod";
-import type { ToolExecutor } from "./tool-executor";
-import type { TaskTracker } from "./task-tracker";
+import { activity } from "../../tui/activity";
+import { stripControl } from "../../tui/text";
+import { formatChange } from "./diff-view";
+import type { ToolPolicy } from "./permissions";
+import { commandRule, isReadOnlyCommand, MAX_TIMEOUT_MS } from "./shell";
+import { ToolExecutor, type FileChange } from "./tool-executor";
 
-export function createAgentTools(executor: ToolExecutor, taskTracker?: TaskTracker) {
-    return {
+export interface ToolSet {
+    tools: Record<string, any>;
+    policies: Record<string, ToolPolicy>;
+}
+
+/** Tools that change nothing. */
+export function createReadTools(executor: ToolExecutor): ToolSet {
+    const tools: Record<string, any> = {
         read_file: tool({
-            description:
-                "Read a text file from the workspace. Use a path relative to the project root.",
+            description: "Read a text file. Each line is prefixed with its number and a tab.",
             inputSchema: z.object({
-                path: z.string().describe("Relative file path"),
+                path: z.string().describe("Path relative to the project root"),
+                offset: z.number().int().optional().describe("First line to read"),
+                limit: z.number().int().optional().describe("Number of lines"),
             }),
-            execute: async ({ path: p }) => executor.readFile(p),
+            execute: async ({ path, offset, limit }) => executor.readFile(path, offset, limit),
         }),
-
-        create_file: tool({
-            description:
-                "Stage creation of a new file (not written until the user approves).",
+        grep: tool({
+            description: "Search file contents with a regular expression. Returns file:line:text.",
             inputSchema: z.object({
-                path: z.string(),
-                content: z.string(),
+                pattern: z.string(),
+                path: z.string().optional().describe("File or folder to search"),
+                glob: z.string().optional().describe('File filter, e.g. "*.ts"'),
+                ignore_case: z.boolean().optional(),
             }),
-            execute: async ({ path: p, content }) => executor.createFile(p, content),
+            execute: async ({ pattern, path, glob, ignore_case }, { abortSignal }) =>
+                executor.grep(pattern, { path, glob, ignoreCase: ignore_case, signal: abortSignal }),
         }),
-
-        modify_file: tool({
-            description:
-                "Stage a full-file replacement for an existing file (pending approval).",
-            inputSchema: z.object({
-                path: z.string(),
-                content: z.string().describe("Complete new file contents"),
-            }),
-            execute: async ({ path: p, content }) => executor.modifyFile(p, content),
-        }),
-
-        delete_file: tool({
-            description: "Stage deletion of a file (pending approval).",
-            inputSchema: z.object({
-                path: z.string(),
-            }),
-            execute: async ({ path: p }) => executor.deleteFile(p),
-        }),
-
-        create_folder: tool({
-            description:
-                "Stage creation of a directory tree (pending approval). Uses mkdir -p on apply.",
-            inputSchema: z.object({
-                path: z.string().describe("Relative directory path"),
-            }),
-            execute: async ({ path: p }) => executor.createFolder(p),
-        }),
-
-        list_files: tool({
-            description: "List files and directories under a path.",
-            inputSchema: z.object({
-                path: z.string(),
-                recursive: z.boolean().optional().default(false),
-            }),
-            execute: async ({ path: p, recursive }) =>
-                executor.listFiles(p, recursive),
-        }),
-
         search_files: tool({
-            description:
-                'Find files matching a glob pattern (e.g. "*.ts", "**/*.md"). Optional content substring filter.',
-            inputSchema: z.object({
-                root: z.string().describe("Directory to search, relative to root"),
-                pattern: z
-                    .string()
-                    .describe("Glob-like pattern using * and ** (forward slashes)"),
-                content_contains: z.string().optional(),
-            }),
-            execute: async ({ root, pattern, content_contains }) =>
-                executor.searchFiles(root, pattern, content_contains),
+            description: 'Find files by glob, e.g. "src/**/*.ts".',
+            inputSchema: z.object({ pattern: z.string(), path: z.string().optional() }),
+            execute: async ({ pattern, path }) => executor.searchFiles(pattern, path),
         }),
-
-        analyze_codebase: tool({
-            description:
-                "Summarize structure: file counts, size, extensions. Read-only.",
-            inputSchema: z.object({
-                path: z.string().default("."),
-            }),
-            execute: async ({ path: p }) => executor.analyzeCodebase(p),
+        list_files: tool({
+            description: "List a folder.",
+            inputSchema: z.object({ path: z.string().optional(), recursive: z.boolean().optional() }),
+            execute: async ({ path, recursive }) => executor.listFiles(path, recursive),
         }),
-
-        execute_shell: tool({
-            description:
-                "Queue a shell command to run in the workspace after user approval. Use with care.",
-            inputSchema: z.object({
-                command: z.string().describe("Single command; runs with shell: true"),
-            }),
-            execute: async ({ command }) => executor.queueShell(command),
-        }),
-
         list_skills: tool({
-            description:
-                "List absolute paths to SKILL.md files under configured skill directories (Cursor / Claude).",
+            description: "List available SKILL.md instruction files.",
             inputSchema: z.object({}),
             execute: async () => executor.listSkills(),
         }),
-
         read_skill: tool({
-            description:
-                "Read a SKILL.md file. Path must be absolute and under skill roots, or use a path returned by list_skills.",
-            inputSchema: z.object({
-                path: z.string(),
-            }),
-            execute: async ({ path: p }) => executor.readSkill(p),
+            description: "Read a SKILL.md returned by list_skills.",
+            inputSchema: z.object({ path: z.string() }),
+            execute: async ({ path }) => executor.readSkill(path),
         }),
-
-        manage_tasks: tool({
-            description: "Manage a checklist of tasks to track your own progress.",
-            inputSchema: z.object({
-                action: z.enum(["set", "start", "complete", "fail"]),
-                tasks: z.array(z.object({
-                    id: z.string(),
-                    title: z.string(),
-                    status: z.enum(["pending", "running", "completed", "failed"])
-                })).optional().describe("Provide full task list when action is 'set'"),
-                taskId: z.string().optional().describe("Provide taskId when action is start/complete/fail")
-            }),
-            execute: async ({ action, tasks, taskId }) => {
-                if (!taskTracker) return "Task tracker unavailable.";
-                switch (action) {
-                    case "set":
-                        if (tasks) taskTracker.setTasks(tasks);
-                        return "Tasks set.";
-                    case "start":
-                        if (taskId) taskTracker.start(taskId);
-                        return `Task ${taskId} started.`;
-                    case "complete":
-                        if (taskId) taskTracker.complete(taskId);
-                        return `Task ${taskId} completed.`;
-                    case "fail":
-                        if (taskId) taskTracker.fail(taskId);
-                        return `Task ${taskId} failed.`;
-                }
-            }
-        }),
-
-        run_tests: tool({
-            description: "Run 'bun test' on the codebase. Pass an optional file path to test a specific file.",
-            inputSchema: z.object({
-                target: z.string().optional().describe("Optional file path to test"),
-            }),
-            execute: async ({ target }) => executor.runTests(target),
-        }),
-
-        obsidian_search: tool({
-            description: "Search for a query in your Obsidian vault.",
-            inputSchema: z.object({
-                query: z.string().describe("Search query"),
-            }),
-            execute: async ({ query }) => executor.searchObsidian(query),
-        }),
-
-        obsidian_read: tool({
-            description: "Read a specific markdown note from your Obsidian vault.",
-            inputSchema: z.object({
-                notePath: z.string().describe("Relative path to the note (e.g., 'Ideas/AdiClaw.md')"),
-            }),
-            execute: async ({ notePath }) => executor.readObsidian(notePath),
-        }),
-
         search_memory: tool({
-            description: "Search your long-term memory for facts, rules, or preferences about the user.",
-            inputSchema: z.object({
-                query: z.string().describe("Keywords to search for in memory (e.g. 'bun', 'deployment preferences')"),
-            }),
+            description: "Search saved facts and preferences about the user.",
+            inputSchema: z.object({ query: z.string() }),
             execute: async ({ query }) => executor.searchMemory(query),
         }),
+    };
 
-        save_memory: tool({
-            description: "Save a new fact, rule, or preference to your long-term memory.",
-            inputSchema: z.object({
-                text: z.string().describe("The fact to remember (e.g. 'User prefers Bun over npm')"),
+    if (ToolExecutor.obsidianVault()) {
+        tools.obsidian_search = tool({
+            description: "Search the user's Obsidian notes, which are outside the project.",
+            inputSchema: z.object({ query: z.string() }),
+            execute: async ({ query }, { abortSignal }) => executor.searchObsidian(query, abortSignal),
+        });
+        tools.obsidian_read = tool({
+            description: "Read an Obsidian note.",
+            inputSchema: z.object({ notePath: z.string().describe("Path inside the vault") }),
+            execute: async ({ notePath }) => executor.readObsidian(notePath),
+        });
+    }
+
+    return { tools, policies: Object.fromEntries(Object.keys(tools).map((name) => [name, "auto"])) };
+}
+
+/** Tools that change files or run commands. Each change is shown before it is made. */
+export function createWriteTools(executor: ToolExecutor): ToolSet {
+    // The gate prepares a change to show it. Applying that same change means
+    // the user gets exactly what they approved.
+    const prepared = new WeakMap<object, FileChange>();
+    const fileTool = (prepare: (args: any) => Promise<FileChange>) => ({
+        policy: (args: any) => async () => {
+            const change = await prepare(args);
+            prepared.set(args, change);
+            const verb = change.after === null ? "Delete" : change.before === null ? "Create" : "Edit";
+            const isDelete = change.after === null;
+            return {
+                key: isDelete ? "delete" : "edit",
+                alwaysLabel: isDelete ? "all file deletions" : "all file edits",
+                title: `${verb} ${stripControl(change.path)}`,
+                detail: formatChange(change),
+            };
+        },
+        execute: async (args: any) => executor.apply(prepared.get(args) ?? (await prepare(args))),
+    });
+
+    const edit = fileTool((a) => executor.prepareEdit(a.path, a.old_string, a.new_string, a.replace_all));
+    const write = fileTool((a) => executor.prepareWrite(a.path, a.content));
+    const remove = fileTool((a) => executor.prepareDelete(a.path));
+
+    return {
+        tools: {
+            edit_file: tool({
+                description: "Replace exact text in a file. Preferred for changing an existing file. old_string must match once, without line numbers.",
+                inputSchema: z.object({
+                    path: z.string(),
+                    old_string: z.string(),
+                    new_string: z.string(),
+                    replace_all: z.boolean().optional(),
+                }),
+                execute: edit.execute,
             }),
-            execute: async ({ text }) => executor.saveMemory(text),
-        }),
+            write_file: tool({
+                description: "Create a file, or replace all of its contents.",
+                inputSchema: z.object({ path: z.string(), content: z.string() }),
+                execute: write.execute,
+            }),
+            delete_file: tool({
+                description: "Delete a file.",
+                inputSchema: z.object({ path: z.string() }),
+                execute: remove.execute,
+            }),
+            execute_shell: tool({
+                description: "Run a shell command in the project root and return its output and exit code. Use it for tests, builds and git.",
+                inputSchema: z.object({
+                    command: z.string(),
+                    timeout_seconds: z.number().int().min(1).max(MAX_TIMEOUT_MS / 1000).optional().describe("Default 120"),
+                }),
+                execute: async ({ command, timeout_seconds }, { abortSignal }) => {
+                    let recent = "";
+                    return executor.shell(command, {
+                        timeoutSeconds: timeout_seconds,
+                        signal: abortSignal,
+                        onOutput: (chunk) => {
+                            recent = (recent + chunk).slice(-400);
+                            activity.setTail(recent);
+                        },
+                    });
+                },
+            }),
+            save_memory: tool({
+                description: "Save a lasting fact or preference the user stated.",
+                inputSchema: z.object({ text: z.string() }),
+                execute: async ({ text }) => executor.saveMemory(text),
+            }),
+        },
+        policies: {
+            edit_file: edit.policy,
+            write_file: write.policy,
+            delete_file: remove.policy,
+            execute_shell: ({ command }: { command: string }) => {
+                if (isReadOnlyCommand(command)) return "auto";
+                return () => {
+                    const rule = commandRule(command);
+                    return {
+                        key: rule.key,
+                        alwaysLabel: rule.label,
+                        title: "Run command",
+                        detail: chalk.cyan(stripControl(command)),
+                    };
+                };
+            },
+            save_memory: "auto",
+        },
     };
 }

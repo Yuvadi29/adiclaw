@@ -4,6 +4,8 @@ export interface AISession{
     provider: AIProvider;
     model: string;
     providerName: string;
+    /** Let a local thinking model reason before it answers. Slower. */
+    think?: boolean;
 };
 
 class SessionStore{

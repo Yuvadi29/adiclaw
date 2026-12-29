@@ -1,6 +1,6 @@
 import { getYouTubeAnalyticsClient } from "./client";
 
-import { CHANNEL_ID } from "./channel";
+import { youtubeChannel } from "./channel";
 
 export interface YouTubeAnalyticsSummary {
   startDate: string;
@@ -28,9 +28,10 @@ function formatDate(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
-export async function getCodingAddaAnalytics(
+export async function getChannelAnalytics(
   options?: AnalyticsOptions,
 ): Promise<YouTubeAnalyticsSummary> {
+  const { channelId } = youtubeChannel();
   const analytics = await getYouTubeAnalyticsClient();
 
   const end = new Date();
@@ -48,7 +49,7 @@ export async function getCodingAddaAnalytics(
   const endDate = options?.endDate ?? formatDate(end);
 
   const response = await analytics.reports.query({
-    ids: `channel==${CHANNEL_ID}`,
+    ids: `channel==${channelId}`,
     startDate,
     endDate,
     metrics: [

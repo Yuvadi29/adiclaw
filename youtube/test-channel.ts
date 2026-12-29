@@ -1,7 +1,7 @@
 import { getMyChannel } from "./channel";
 
 try {
-  console.log("\nFetching Coding Adda channel...\n");
+  console.log("\nFetching channel...\n");
 
   const channel = await getMyChannel();
 

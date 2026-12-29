@@ -1,14 +1,16 @@
+import chalk from "chalk";
 import type { Command } from "./types";
-import { runAgentMode } from "../modes/agent/orchestrator";
+import { getSession } from "../modes/session";
 
 export const agentCommand: Command = {
     name: "agent",
     aliases: ["a"],
-    description: "Run the autonomous agent to execute tasks",
+    description: "Do a task, or switch to Agent mode: edits and commands, with your approval",
 
     async execute(args) {
-        // If args are provided, pass them as the initial goal
-        const goal = args.length > 0 ? args.join(" ") : undefined;
-        await runAgentMode(goal);
+        const session = getSession();
+        session.mode = "agent";
+        if (args.length > 0) await session.send(args.join(" "));
+        else console.log(chalk.dim("  Agent mode. I ask before changing files or running commands.\n"));
     }
 };

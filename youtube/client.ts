@@ -1,4 +1,4 @@
-import { google } from "googleapis";
+import { loadGoogle } from "./google";
 import { getYouTubeAuth } from "./auth";
 
 let authPromise: ReturnType<typeof getYouTubeAuth> | null = null;
@@ -14,7 +14,7 @@ async function getAuth() {
 export async function getYouTubeClient() {
   const auth = await getAuth();
 
-  return google.youtube({
+  return loadGoogle().youtube({
     version: "v3",
     auth,
   });
@@ -23,7 +23,7 @@ export async function getYouTubeClient() {
 export async function getYouTubeAnalyticsClient() {
   const auth = await getAuth();
 
-  return google.youtubeAnalytics({
+  return loadGoogle().youtubeAnalytics({
     version: "v2",
     auth,
   });

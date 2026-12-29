@@ -2,157 +2,68 @@ import chalk from "chalk";
 import figlet from "figlet";
 import { aiSession } from "../ai/session";
 import { sessionTracker } from "../ai/session/session-tracker";
-import { loadConfig } from "../config/config";
-import { runREPL } from "./repl";
+import { saveSettingsFile, setSettings, settings } from "../config/settings";
+import { initMCP } from "../mcp";
 import { memory } from "../memory";
-import { setYouTubeSession } from "../youtube/session";
+import { getSession } from "../modes/session";
+import { runREPL } from "./repl";
 
-import { inferenceEngine } from "../inference";
-
-const BANNER_FONT = "ANSI Shadow";
-const SHADOW = chalk.hex("#818CF8");
-const PRIMARY = chalk.hex("#E0E7FF");
-
-async function printBannerWithShadow(ascii: string) {
-  const bannerLines = ascii.replace(/\s+$/, "").split("\n");
-  const maxLen = Math.max(...bannerLines.map((l) => l.length), 0);
-  const rowWidth = maxLen + 2;
-
-  // Draw shadow first
-  for (const line of bannerLines) {
-    console.log(SHADOW("  " + line).padEnd(rowWidth));
-  }
-
-  // Laser scanner effect sweeping left to right
-  const width = rowWidth + 10;
-  for (let col = 0; col < width; col += 2) {
-    process.stdout.write(`\x1b[${bannerLines.length}A`);
-
-    for (let i = 0; i < bannerLines.length; i++) {
-      const line = ("  " + bannerLines[i]).padEnd(rowWidth);
-      let coloredLine = "";
-      for (let j = 0; j < line.length; j++) {
-        const dist = Math.abs(j - col);
-        if (dist < 2) {
-          coloredLine += chalk.white.bold(line[j]);
-        } else if (dist < 5) {
-          coloredLine += chalk.cyanBright(line[j]);
-        } else if (dist < 8) {
-          coloredLine += chalk.blueBright(line[j]);
-        } else if (j < col) {
-          coloredLine += PRIMARY(line[j]);
-        } else {
-          coloredLine += SHADOW(line[j]);
-        }
-      }
-      console.log(coloredLine);
-    }
-    await Bun.sleep(25);
-  }
-
-  console.log();
-}
-
-async function bootSequence() {
-  const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-  const steps = ["Initializing inference engine", "Loading tools", "Pre-warming active model weights"];
-
-  for (const step of steps) {
-    let currentFrame = 0;
-    const duration = 300 + Math.random() * 400;
-    const endTime = Date.now() + duration;
-
-    while (Date.now() < endTime) {
-      process.stdout.write(
-        `\r${chalk.cyan(frames[currentFrame % frames.length])} ${chalk.gray(step + "...")}`,
-      );
-      currentFrame++;
-      await Bun.sleep(50);
-    }
-
-    process.stdout.write(
-      `\r${chalk.green("✔")} ${chalk.white(step + "...")}\x1b[K\n`,
-    );
-  }
-
-  console.log();
-}
-
-export async function runWakeUp() {
-  // Banner
-  let ascii: string;
+function banner(): string {
   try {
-    ascii = figlet.textSync("AdiClaw", { font: BANNER_FONT });
+    return figlet.textSync("AdiClaw", { font: "ANSI Shadow" });
   } catch {
-    ascii = figlet.textSync("AdiClaw", {
-      font: "Standard",
-      horizontalLayout: "full",
-    });
+    return figlet.textSync("AdiClaw");
   }
-  await printBannerWithShadow(ascii);
+}
 
-  // Load config from env (no interactive prompts)
-  const config = loadConfig();
+/** Show the prompt at once. Everything slow happens behind it. */
+export async function runWakeUp({ resume }: { resume?: string | true } = {}) {
+  if (!settings().configured && process.stdin.isTTY) {
+    const { runSetup } = await import("../commands/setup");
+    await runSetup();
+    setSettings(); // read what was saved
+    if (!settings().configured) {
+      saveSettingsFile({}); // setup was cancelled: do not ask on every start
+      setSettings();
+    }
+  }
+  const config = settings();
   aiSession.set({
     provider: config.provider,
     model: config.model,
     providerName: config.providerName,
+    think: config.think,
   });
-
   sessionTracker.start(config.providerName, config.model);
-  inferenceEngine.warmup(config.model, config.provider).catch(() => {});
+  memory.initialize();
 
-  await bootSequence();
+  console.log(chalk.hex("#A5B4FC")(banner().trimEnd()));
+  console.log(chalk.dim(`  ${config.providerName} · ${config.model} · ${process.cwd()}\n`));
 
-  console.log(chalk.gray("Initializing MCP servers..."));
-  const { initMCP } = await import("../mcp");
-  await initMCP();
-
-  // Workspace indexing
-  console.log(chalk.gray("Indexing workspace..."));
-  const { scan } = await import("../workspace/scanner");
-  await scan(process.cwd());
-
-  // Coding Adda Analytics
-  console.log(chalk.gray("Loading Coding Adda analytics..."));
-
-  try {
-    const { getMyChannel } = await import("../youtube/channel");
-
-    const { getCodingAddaAnalytics } = await import("../youtube/analytics");
-
-    const { renderYouTubeDashboard } = await import("../youtube/dashboard");
-
-    const channel = await getMyChannel();
-
-    const analytics = await getCodingAddaAnalytics();
-
-    setYouTubeSession(channel, analytics);
-
-    renderYouTubeDashboard(channel, analytics);
-  } catch (error) {
-    console.log(chalk.yellow("⚠ Could not load YouTube analytics."));
-
-    if (process.env.NODE_ENV === "development") {
-      console.error(error);
-    }
+  for (const warning of config.warnings) console.log(chalk.yellow(`  ⚠ ${warning}`));
+  if (config.provider === "openrouter" && !config.keys.openrouter) {
+    console.log(chalk.yellow("  ⚠ No OpenRouter key found. Add one with: adiclaw setup\n"));
   }
 
-  //Initializing Memory
-  console.log(chalk.grey("Loading Memory...."));
-  memory.initialize();
-  console.log(chalk.grey("Memory Loaded.."));
+  // Neither may delay the prompt. If one fails, whatever needs it says so.
+  initMCP().catch(() => {});
+  getSession().prewarm().catch(() => {});
 
-  // console.log(memory.all());
-
-  // Show active config
-  console.log(
-    chalk.dim(
-      `  Provider: ${chalk.white(config.providerName)}  Model: ${chalk.white(config.model)}\n`,
-    ),
-  );
-
-  // Enter REPL
+  if (resume) await resumeFrom(resume);
   await runREPL();
+}
+
+async function resumeFrom(which: string | true) {
+  const { pickSession, resumeSession } = await import("../commands/resume");
+  if (which === true) {
+    await pickSession();
+    return;
+  }
+  const id = which === "last" ? getSession().savedSessions()[0]?.id : which;
+  try {
+    if (id) resumeSession(id);
+    else console.log(chalk.dim("  No earlier conversation in this folder. Starting a new one.\n"));
+  } catch {
+    console.log(chalk.yellow(`  No conversation ${id} in this folder. Starting a new one.\n`));
+  }
 }

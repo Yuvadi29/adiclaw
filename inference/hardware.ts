@@ -1,3 +1,4 @@
+import type { InferenceMode } from "./types";
 import { cpus, totalmem } from "node:os";
 
 export interface MacHardwareProfile {
@@ -13,7 +14,6 @@ export interface MacHardwareProfile {
     num_gpu: number;
     num_batch: number;
     num_ubatch: number;
-    num_ctx: number;
     keep_alive: string;
   };
 }
@@ -91,8 +91,6 @@ class HardwareDetector {
         // High-throughput prompt processing batching
         num_batch: isAppleSilicon ? 1024 : 512,
         num_ubatch: 512,
-        // High-capacity context window for full tool schemas, code context, and history
-        num_ctx: 16384,
         // Keep resident in unified memory (2 hours)
         keep_alive: "2h",
       },
@@ -104,30 +102,9 @@ class HardwareDetector {
   /**
    * Get options tuned for a specific mode
    */
-  getOptionsForMode(mode?: "ask" | "plan" | "agent"): Record<string, any> {
-    const base = this.getProfile().optimalSettings;
-    switch (mode) {
-      case "ask":
-        return {
-          ...base,
-          num_ctx: 16384,
-          temperature: 0.6,
-        };
-      case "plan":
-        return {
-          ...base,
-          num_ctx: 16384,
-          temperature: 0.7,
-        };
-      case "agent":
-        return {
-          ...base,
-          num_ctx: 16384,
-          temperature: 0.5,
-        };
-      default:
-        return base;
-    }
+  getOptionsForMode(mode?: InferenceMode): Record<string, any> {
+    const temperature = { ask: 0.6, plan: 0.7, agent: 0.5, explore: 0.4, compact: 0.3 }[mode ?? "ask"];
+    return { ...this.getProfile().optimalSettings, temperature };
   }
 }
 

@@ -1,24 +1,22 @@
-import { workspace } from "../workspace";
-import path from "path";
+import { isExcluded, resolveInside } from "../workspace/policy";
 
-export async function buildFileContents(mentions: string[]): Promise<string> {
-    if (!mentions || mentions.length === 0) return "";
-    
+export async function buildFileContents(
+    mentions: string[],
+    root: string = process.cwd(),
+): Promise<string> {
     let content = "";
     for (const mention of mentions) {
-        const absolutePath = path.resolve(process.cwd(), mention);
-        
-        if (workspace.has(absolutePath)) {
-            try {
-                const fileContent = await workspace.read(absolutePath);
-                content += `\n<file path="${mention}">\n${fileContent}\n</file>\n`;
-            } catch (err) {
-                console.warn(`Could not read mentioned file: ${mention}`);
+        try {
+            const { abs, realRel } = resolveInside(root, mention);
+            if (isExcluded(mention) || isExcluded(realRel)) {
+                console.warn(`Skipped protected file: ${mention}`);
+                continue;
             }
-        } else {
-            console.warn(`Could not find mentioned file in workspace: ${mention}`);
+            const fileContent = await Bun.file(abs).text();
+            content += `\n<file path="${mention}">\n${fileContent}\n</file>\n`;
+        } catch {
+            console.warn(`Could not read mentioned file: ${mention}`);
         }
     }
-    
     return content;
 }

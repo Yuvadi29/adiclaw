@@ -1,6 +1,8 @@
 import { initMCP, mcpRegistry, getAITools } from "../mcp";
 import { rawYouTubeTools, youtubeMCPProvider } from "../mcp/providers/youtube";
 
+const allTools = () => mcpRegistry.getProviders().flatMap((p) => p.getTools());
+
 console.log("=== Testing YouTube MCP Integration ===");
 
 // 1. Initialize MCP
@@ -10,7 +12,7 @@ await initMCP();
 const registeredProviders = mcpRegistry.getProviders();
 console.log(`Registered Providers: ${registeredProviders.map(p => p.name).join(", ")}`);
 
-const tools = mcpRegistry.getTools();
+const tools = allTools();
 console.log(`Total MCP Tools registered: ${tools.length}`);
 for (const t of tools) {
   console.log(`  - [${t.name}]: ${t.description.slice(0, 70)}...`);
@@ -39,7 +41,7 @@ const expectedTools = [
 
 
 for (const name of expectedTools) {
-  const found = mcpRegistry.findTool(name);
+  const found = allTools().find((t) => t.name === name);
   if (!found) {
     throw new Error(`Missing expected MCP tool: ${name}`);
   }

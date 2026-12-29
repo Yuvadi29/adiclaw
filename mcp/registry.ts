@@ -1,4 +1,9 @@
-import type { MCPProvider, MCPTool } from "./types";
+import type { MCPProvider } from "./types";
+
+/** Model providers accept only letters, digits and underscores here, up to 64 characters. */
+export function safeToolName(name: string): string {
+    return name.replace(/\W/g, "_").slice(0, 64);
+}
 
 export class MCPRegistry {
     private providers = new Map<string, MCPProvider>();
@@ -11,11 +16,7 @@ export class MCPRegistry {
         return [...this.providers.values()];
     }
 
-    getTools(): MCPTool[] {
-        return this.getProviders().flatMap(provider => provider.getTools());
-    }
-
-    findTool(name: string) {
-        return this.getTools().find(tool => tool.name === name);
+    getProvider(name: string) {
+        return this.providers.get(name);
     }
 }
