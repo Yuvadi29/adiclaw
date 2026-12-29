@@ -1,6 +1,6 @@
 # 🐾 AdiClaw
 
-> **A terminal coding agent for local and cloud models, built with Bun, TypeScript and the Vercel AI SDK.**
+> **An autonomous AI Powered CLI coding assistant & high-performance inference engine built with Bun, TypeScript, Vercel AI SDK, Ollama, OpenRouter, and Firecrawl.**
 
 ## 🎥 Demo
 
