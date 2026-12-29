@@ -1,6 +1,6 @@
 # 🐾 AdiClaw
 
-> **An autonomous, sandboxed AI Powered CLI coding assistant & high-performance inference engine built with Bun, TypeScript, Vercel AI SDK, Ollama, OpenRouter, and Firecrawl.**
+> **An autonomous, sandboxed AI Powered local CLI coding assistant & high-performance inference engine built with Bun, TypeScript, Vercel AI SDK, Ollama, OpenRouter, and Firecrawl.**
 
 ## 🎥 Demo
 
